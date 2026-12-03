@@ -36,7 +36,7 @@ class BerrySettings:
     # Model dropdowns (Tier 1 cost-conscious defaults)
     coding_model: str = "gemini-3.8-flash"
     search_model: str = "gemini-3.8-flash"
-    rag_model: str = "gemini-3.5-flash-lite"
+    rag_model: str = "gemini-3.8-flash"
     image_model: str = "gemini-3.1-flash-lite-image"
     audio_model: str = "lyria-3-clip-preview"
     effort_level: str = "MEDIUM"
@@ -50,9 +50,9 @@ class BerrySettings:
     computer_use: bool = False
 
     # Health check thresholds
-    health_warn_rtt_ms: float = 900.0
-    health_warn_kbps: float = 50.0
-    health_timeout_s: float = 6.0
+    health_warn_rtt_ms: float = 1200.0
+    health_warn_kbps: float = 5.0
+    health_timeout_s: float = 8.0
 
     # LCD dashboard configuration (default pages 1-3)
     lcd_pages: list[int] = field(default_factory=lambda: [1, 2, 3])

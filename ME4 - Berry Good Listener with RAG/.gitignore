@@ -7,6 +7,8 @@ benchmark_turns.csv
 .lgd-nfy0
 
 # Knowledge & conversation data (user-specific)
+knowledge/*
+!knowledge/.gitkeep
 knowledge/.manifest.json
 knowledge/.cache/
 conversations/*.md

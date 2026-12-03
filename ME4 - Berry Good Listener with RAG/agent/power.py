@@ -88,6 +88,10 @@ class LocalWakeWordSpotter:
         self._stop_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._active = False
+        self._op_lock = threading.Lock()
+        self._ignore_until = 0.0
+        # Software gain boost ONLY for Vosk (compensates for G-MARK Mic=38% AEC calibration)
+        self.vosk_gain = 3.2
 
     @property
     def is_running(self) -> bool:
@@ -110,40 +114,48 @@ class LocalWakeWordSpotter:
             print(f"⚠️ [WAKE WORD]: Vosk load failed ({exc}).", flush=True)
             return False
 
-    def start(self) -> bool:
+    def start(self, grace_s: float = 0.6) -> bool:
         """Activates wake-word listening (called ONLY on entering PAUSED)."""
-        if self._active:
+        with self._op_lock:
+            if self._active:
+                return True
+            if not self._load_model():
+                return False
+            import vosk
+            self._rec = vosk.KaldiRecognizer(self._model, self.sample_rate, json.dumps(WAKE_GRAMMAR))
+            self._stop_ev.clear()
+            self._ignore_until = time.monotonic() + grace_s
+            while not self._queue.empty():
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
+            self._active = True
+            self._thread = threading.Thread(target=self._loop, name="berry-wake-word", daemon=True)
+            self._thread.start()
+            print("👂 [WAKE WORD]: Local wake-word spotter active (listening for 'wake up' / 'hey berry').", flush=True)
             return True
-        if not self._load_model():
-            return False
-        import vosk
-        self._rec = vosk.KaldiRecognizer(self._model, self.sample_rate, json.dumps(WAKE_GRAMMAR))
-        self._stop_ev.clear()
-        while not self._queue.empty():
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                break
-        self._active = True
-        self._thread = threading.Thread(target=self._loop, name="berry-wake-word", daemon=True)
-        self._thread.start()
-        print("👂 [WAKE WORD]: Local wake-word spotter active (listening for 'wake up').", flush=True)
-        return True
 
     def stop(self) -> None:
         """Immediately suspends wake-word CPU work (called on leaving PAUSED)."""
-        self._active = False
-        self._stop_ev.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
-        self._thread = None
-        self._rec = None
+        with self._op_lock:
+            self._active = False
+            self._stop_ev.set()
+            t, self._thread = self._thread, None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.0)
+        with self._op_lock:
+            self._rec = None
 
     def feed_audio(self, pcm_16k: bytes) -> None:
-        """Non-blocking audio feed from VAD processor when PAUSED."""
-        if not self._active:
+        """Non-blocking audio feed from VAD processor when PAUSED (applies Vosk-only gain boost)."""
+        if not self._active or time.monotonic() < self._ignore_until:
             return
         try:
+            if self.vosk_gain != 1.0 and pcm_16k:
+                import numpy as np
+                arr = np.frombuffer(pcm_16k, dtype=np.int16).astype(np.float32) * self.vosk_gain
+                pcm_16k = np.clip(arr, -32767.0, 32767.0).astype(np.int16).tobytes()
             self._queue.put_nowait(pcm_16k)
         except queue.Full:
             try:
@@ -233,15 +245,22 @@ class PowerController:
             self.vad.set_paused(True)
             self.vad.wake_audio_callback = self.wake_spotter.feed_audio
         if self.wake_word_enabled:
-            threading.Thread(target=self.wake_spotter.start, daemon=True, name="wake-start").start()
+            grace = 2.2 if reason.startswith("voice:") else 0.4
+            threading.Thread(
+                target=self.wake_spotter.start,
+                kwargs={"grace_s": grace},
+                daemon=True,
+                name="wake-start",
+            ).start()
         if self.hw_mgr:
             try:
                 self.hw_mgr.status_led.off()
-                self.hw_mgr.lcd.show_status("PAUSED", "Say 'wake up'", rms=0.0)
             except Exception:
                 pass
         if self.ipc:
             self.ipc.set_power_state(PowerState.PAUSED.value)
+            self.ipc.publish_transcript("ai", "end")
+            self.ipc.publish_event("notice", {"text": "Paused (sleep). Say 'wake up' or click Berry to resume."})
         return self.state
 
     def wake(self, source: str = "ui") -> PowerState:
@@ -257,11 +276,19 @@ class PowerController:
         if self.hw_mgr:
             try:
                 self.hw_mgr.on_idle()
+                # Subtle short chirp confirms voice wake immediately
+                if source.startswith("voice:"):
+                    threading.Thread(
+                        target=self.hw_mgr.alarm_timer.buzzer.beep,
+                        kwargs={"duration": 0.08},
+                        daemon=True,
+                    ).start()
             except Exception:
                 pass
         if self.ipc:
             self.ipc.set_power_state(PowerState.ACTIVE.value)
             self.ipc.set_state("idle")
+            self.ipc.publish_event("notice", {"text": f"Awake and listening! (woken via {source})"})
         return self.state
 
     def stop(self, reason: str = "ui") -> PowerState:

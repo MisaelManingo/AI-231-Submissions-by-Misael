@@ -7,7 +7,8 @@ set -euo pipefail
 echo "Switching Raspberry Pi 5 desktop session back to default Wayland (labwc)..."
 sudo raspi-config nonint do_wayland W3
 
-# Remove the X11-only xcompmgr autostart entry if present
+# Remove the X11-only autostart entries if present
 rm -f "${HOME}/.config/autostart/xcompmgr-berry.desktop"
+rm -f "${HOME}/.config/autostart/berry-x11-display.desktop"
 
 echo "Done! Default Wayland (labwc) restored. Please reboot ('sudo reboot') for Wayland to take effect."

@@ -21,5 +21,15 @@ OnlyShowIn=LXDE;Openbox;XFCE;
 X-GNOME-Autostart-enabled=true
 EOF
 
-echo "Done! X11 + xcompmgr configured. Please reboot ('sudo reboot') for X11 to take effect."
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cat > "${AUTOSTART_DIR}/berry-x11-display.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Berry X11 HDMI Display & 7-inch DPI Fix
+Exec="${SCRIPT_DIR}/fix_x11_display.sh"
+OnlyShowIn=LXDE;Openbox;XFCE;
+X-GNOME-Autostart-enabled=true
+EOF
+
+echo "Done! X11 + HDMI auto-primary + xcompmgr configured. Please reboot ('sudo reboot') for X11 to take effect."
 echo "To revert back to Wayland (labwc) anytime: sudo raspi-config nonint do_wayland W3 && sudo reboot"

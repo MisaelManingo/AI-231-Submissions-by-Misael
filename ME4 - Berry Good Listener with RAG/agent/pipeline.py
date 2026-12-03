@@ -451,13 +451,30 @@ class FullDuplexVoiceAgent:
             self.power_ctrl.set_wake_word_enabled(snap.wake_word_enabled)
         if "live_transcription" in changed and self.llm:
             self.llm.set_live_transcription(snap.live_transcription)
+        if "lcd_pages" in changed and self.lcd_dashboard is not None:
+            try:
+                self.lcd_dashboard._page_cursor = 0
+                self.lcd_dashboard.step_once()
+            except Exception:
+                pass
         if self.ipc:
             self.ipc.publish_event("settings", {"settings": self.settings_mgr.to_dict()})
-        # Note: changes affecting tool declarations or Live model take effect on reconnect
-        if changed & {"live_extended_thinking", "effort_level", "rag_enabled", "maps_grounding", "computer_use", "redundancy_confirmation"}:
-            print(f"⚙️  [SETTINGS]: Hot-applied {sorted(changed)} (reconnecting Live session to update declarations).", flush=True)
+        # Settings that alter Live model ID or declared tool schemas reconnect Live (~1s, keeping session handle)
+        live_keys = changed & {"live_extended_thinking", "rag_enabled", "maps_grounding", "computer_use"}
+        if live_keys:
+            print(f"⚙️  [SETTINGS]: Hot-applied {sorted(changed)} (reconnecting Live session seamlessly).", flush=True)
+            if self.ipc:
+                self.ipc.publish_event(
+                    "notice",
+                    {"text": f"Applied {', '.join(sorted(live_keys))}: refreshing Live session (~1s, conversation continues)..."},
+                )
             if self.llm and self._loop and self._loop.is_running():
                 asyncio.run_coroutine_threadsafe(self._refresh_live_session(), self._loop)
+        elif changed and self.ipc:
+            self.ipc.publish_event(
+                "notice",
+                {"text": f"Applied instantly (real-time): {', '.join(sorted(changed))}."},
+            )
 
     async def _refresh_live_session(self):
         if not self.llm:

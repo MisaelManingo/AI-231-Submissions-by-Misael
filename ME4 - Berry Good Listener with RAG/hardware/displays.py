@@ -48,20 +48,24 @@ class LCDDisplay:
         self._wake = threading.Event()
         self._running = True
         self._writer_thread = None
+        self.dashboard_mode = False  # True when ME4 LCDDashboard exclusively owns the 20x4 display
 
         if not self.mock:
             try:
                 self.lcd = CharLCD("PCF8574", addr, cols=self.cols, rows=self.rows)
-                self.lcd.clear()
+                with self.lock:
+                    self.lcd.clear()
+                    self.lcd.home()
                 print(f"[LCD DISPLAY]: 20x4 LCD connected at I2C address 0x{addr:02X}")
             except Exception as e:
                 print(f"[LCD WARNING]: Could not open I2C LCD at 0x{addr:02X} ({e}). Using mock LCD.")
                 self.mock = True
 
     def set_line(self, row: int, text: str):
-        """Sets line in buffer, padded or truncated to 20 chars."""
+        """Sets line in buffer, sanitized to printable ASCII and padded/truncated to 20 chars."""
         if 0 <= row < self.rows:
-            formatted = f"{text:<20}"[:self.cols]
+            clean = "".join(ch if 32 <= ord(ch) <= 126 else " " for ch in str(text))
+            formatted = f"{clean:<20}"[:self.cols]
             self.buffer[row] = formatted
 
     def flush(self, force: bool = False):
@@ -95,7 +99,9 @@ class LCDDisplay:
                     print(f"[LCD I2C ERROR]: Write failed: {e}")
 
     def update_vu(self, rms: float):
-        """Updates line 1 with real-time audio VU meter (throttled)."""
+        """Updates line 1 with real-time audio VU meter (disabled when LCDDashboard owns display)."""
+        if self.dashboard_mode:
+            return
         norm_rms = min(1.0, max(0.0, rms * 15.0))
         bars = int(norm_rms * 12)
         vu_bar = "#" * bars + "." * (12 - bars)
@@ -103,14 +109,10 @@ class LCDDisplay:
         self.flush()
 
     def show_status(self, state: str, details: str = "", rms: float = 0.0):
-        """
-        Updates the 4-line headless status display:
-        Row 0: State banner (e.g. [LISTENING], [THINKING], [SPEAKING])
-        Row 1: Audio VU meter (RMS)
-        Row 2: Action or context details
-        Row 3: Clock & System status
-        """
+        """Updates the 4-line headless status display (disabled when LCDDashboard owns display)."""
         self.current_state = state
+        if self.dashboard_mode:
+            return
         norm_rms = min(1.0, max(0.0, rms * 15.0))
         bars = int(norm_rms * 12)
         vu_bar = "#" * bars + "." * (12 - bars)

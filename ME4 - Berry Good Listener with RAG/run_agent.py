@@ -8,9 +8,14 @@ Usage:
 
 import sys
 import asyncio
+import logging
 import signal
 import argparse
 from pathlib import Path
+
+# Never log raw HTTP query strings (which include ?key=... API keys)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # Ensure project root in sys.path
 BASE_DIR = Path(__file__).resolve().parent

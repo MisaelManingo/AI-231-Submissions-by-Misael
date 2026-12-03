@@ -244,6 +244,8 @@ class ToolRegistry:
     def __init__(self, ctx: Optional[ToolContext] = None):
         self.ctx = ctx or ToolContext()
         self._entries: dict[str, ToolEntry] = {}
+        self._in_flight: set[str] = set()
+        self._recent_calls: dict[str, tuple[float, str]] = {}
 
     def register(self, entry: ToolEntry) -> None:
         self._entries[entry.name] = entry
@@ -333,12 +335,13 @@ class ToolRegistry:
                 f"Only call '{entry.name}' again with confirmed=true after they say yes."
             )
 
-        # Immediate short spoken acknowledgement for slow tools when extended thinking is off
-        if entry.slow and not ext_thinking and self.ctx.speak_immediate:
+        # Slow tool immediate feedback: show ack in GUI speech bubble immediately WITHOUT sending
+        # mid-turn client_content to Gemini Live (sending client_content during an in-flight tool
+        # call triggers a Live API interruption and causes duplicate tool call loops).
+        # Berry speaks the brief ack naturally before emitting the call per the system prompt.
+        if entry.slow and not ext_thinking and self.ctx.ipc is not None:
             try:
-                res = self.ctx.speak_immediate(entry.ack_phrase)
-                if asyncio.iscoroutine(res):
-                    asyncio.create_task(res)
+                self.ctx.ipc.publish_transcript("ai", "append", f"{entry.ack_phrase} ")
             except Exception:
                 pass
 
@@ -348,24 +351,39 @@ class ToolRegistry:
             except Exception:
                 pass
 
+        # In-flight & rapid-duplicate guard (prevents identical slow calls from looping)
+        call_sig = f"{name}:{sorted((k, str(v)) for k, v in kwargs.items())}"
+        now_m = time.monotonic()
+        if entry.slow:
+            if call_sig in self._in_flight:
+                return f"'{name}' is already running for that query; wait for the result."
+            prev = self._recent_calls.get(call_sig)
+            if prev is not None and (now_m - prev[0]) < 4.0:
+                return prev[1]
+            self._in_flight.add(call_sig)
+
         t0 = time.perf_counter()
         sig = inspect.signature(entry.fn)
         if "ctx" in sig.parameters:
             kwargs["ctx"] = self.ctx
 
+        out = ""
         try:
             if inspect.iscoroutinefunction(entry.fn):
                 result = await entry.fn(**kwargs)
             else:
                 result = await asyncio.to_thread(entry.fn, **kwargs)
             out = str(result)
+            if entry.slow:
+                self._recent_calls[call_sig] = (time.monotonic(), out)
         except Exception as exc:
             out = f"Error executing '{name}': {exc}"
         finally:
+            self._in_flight.discard(call_sig)
             dur_ms = (time.perf_counter() - t0) * 1000.0
             if self.ctx.conv_logger:
                 safe_args = {k: v for k, v in kwargs.items() if k != "ctx"}
-                self.ctx.conv_logger.log_tool_call(name, safe_args, out if "out" in locals() else "", dur_ms)
+                self.ctx.conv_logger.log_tool_call(name, safe_args, out, dur_ms)
         return out
 
     def bind_to_pipecat(

@@ -138,7 +138,7 @@ def extract_pdf_images(pdf_path: Path, source_name: str, img_cache_dir: Path) ->
     """Extracts embedded raster images from PDF pages via PyMuPDF (fitz)."""
     artifacts: list[PreparedArtifact] = []
     try:
-        import fitz  # pymupdf
+        import pymupdf as fitz
         img_cache_dir.mkdir(parents=True, exist_ok=True)
         doc = fitz.open(str(pdf_path))
         seen_xrefs: set[int] = set()

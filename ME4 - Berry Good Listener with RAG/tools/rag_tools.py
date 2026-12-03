@@ -16,6 +16,25 @@ from typing import Optional
 from tools.registry import ToolContext, register_tool
 
 
+@register_tool(group="rag")
+def list_documents(ctx: ToolContext) -> str:
+    """
+    Lists all reference documents currently in the knowledge/ folder and whether they are indexed
+    in Gemini File Search. Call this whenever the user asks what files, PDFs, slides, or notes
+    are available in the knowledge base.
+    """
+    if ctx.rag_engine is None:
+        return "Document knowledge base is not initialized."
+    files = ctx.rag_engine.list_indexed_files()
+    if not files:
+        return "The knowledge/ folder currently has no supported documents."
+    lines = [
+        f"{f['filename']} ({f['size_kb']} KB, {'indexed' if f['indexed'] else 'indexing...'})"
+        for f in files
+    ]
+    return f"Knowledge base documents ({len(files)}): " + "; ".join(lines) + "."
+
+
 @register_tool(
     group="rag",
     slow=True,
@@ -23,17 +42,20 @@ from tools.registry import ToolContext, register_tool
 )
 def search_documents(ctx: ToolContext, query: str, source_filter: str = "") -> str:
     """
-    Searches the user's indexed reference documents (PDF, DOCX, PPTX, MD, TXT, CSV, XLSX, extracted images)
-    via Gemini File Search and returns a grounded answer with file and page/slide citations.
-    Use whenever the user asks about their notes, lectures, papers, manuals, or reference files.
-    query: Question to answer from the reference documents.
-    source_filter: Optional exact filename filter (e.g., 'lecture3.pdf').
+    Searches or summarizes the user's indexed reference documents in the knowledge/ folder
+    (PDF, DOCX, PPTX, MD, TXT, CSV, XLSX, extracted images) via Gemini File Search and returns
+    a grounded answer with file and page/slide citations.
+    Use whenever the user asks to summarize, explain, or look up anything from their PDFs,
+    notes, lectures, papers, or knowledge folder — leave source_filter empty unless narrowing
+    to one specific file.
+    query: Question or summary request to answer from the reference documents.
+    source_filter: Optional filename hint (fuzzy-matched automatically; leave empty to search all).
     """
     if ctx.rag_engine is None:
         return "Document search is not available right now."
 
     s = ctx.settings_mgr.current if ctx.settings_mgr else None
-    model = s.rag_model if s else "gemini-3.5-flash-lite"
+    model = s.rag_model if s else "gemini-3.8-flash"
     effort = s.effort_level if s else "MEDIUM"
 
     res = ctx.rag_engine.query(query, model=model, effort=effort, source_filter=source_filter)
@@ -45,7 +67,7 @@ def search_documents(ctx: ToolContext, query: str, source_filter: str = "") -> s
         )
 
     if ctx.ipc is not None and res.citations:
-        ctx.ipc.publish_transcript("ai", "append", "", citations=res.citations)
+        ctx.ipc.publish_event("citations", {"citations": res.citations})
 
     cite_spoken = res.format_spoken_citations()
     cite_suffix = f" ({cite_spoken})" if cite_spoken else ""

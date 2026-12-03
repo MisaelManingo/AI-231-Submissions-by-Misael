@@ -16,8 +16,10 @@ Section 12 features:
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -48,14 +50,31 @@ class RAGResult:
     def format_spoken_citations(self) -> str:
         if not self.citations:
             return ""
-        seen = []
+        by_src: dict[str, list[int]] = {}
+        order: list[str] = []
         for c in self.citations:
-            src = c.get("source") or "document"
+            src = str(c.get("source") or "document")
+            if src not in by_src:
+                by_src[src] = []
+                order.append(src)
             pg = c.get("page")
-            label = f"{src}, page {pg}" if pg else src
-            if label not in seen:
-                seen.append(label)
-        return "Per " + "; ".join(seen[:3])
+            if pg is not None:
+                try:
+                    p_int = int(pg)
+                    if p_int not in by_src[src]:
+                        by_src[src].append(p_int)
+                except Exception:
+                    pass
+        parts = []
+        for src in order[:3]:
+            pages = sorted(by_src[src])
+            if len(pages) == 1:
+                parts.append(f"{src}, page {pages[0]}")
+            elif len(pages) > 1:
+                parts.append(f"{src}, pages {', '.join(str(p) for p in pages[:4])}")
+            else:
+                parts.append(src)
+        return "Per " + "; ".join(parts)
 
 
 class RAGIndexer:
@@ -362,37 +381,87 @@ class RAGIndexer:
                 pass
             self._observer = None
 
-    def query(
-        self,
-        question: str,
-        model: str = "gemini-3.5-flash-lite",
-        effort: str = "MEDIUM",
-        source_filter: str = "",
-    ) -> RAGResult:
-        """Runs a separate Gemini generate_content call grounded in the File Search store."""
-        from google.genai import types
+    def list_indexed_files(self) -> list[dict[str, Any]]:
+        """Returns metadata for all files present in knowledge/ and their indexing status."""
+        disk_files = self._iter_knowledge_files()
+        indexed = self.manifest.get("files", {})
+        out = []
+        for p in disk_files:
+            rel = str(p.relative_to(self.knowledge_dir))
+            entry = indexed.get(rel)
+            out.append({
+                "filename": p.name,
+                "rel_path": rel,
+                "size_kb": round(p.stat().st_size / 1024.0, 1),
+                "indexed": bool(entry and entry.get("doc_names")),
+                "doc_count": len(entry.get("doc_names", [])) if entry else 0,
+            })
+        return out
 
-        store_name = self.manifest.get("store_name")
-        if not store_name or not self.manifest.get("files"):
-            return RAGResult(
-                found=False,
-                answer="No documents are indexed in the knowledge base yet.",
-                citations=[],
-                model_used=model,
-            )
+    def resolve_source_filter(self, raw_filter: str) -> Optional[str]:
+        """
+        Fuzzy-matches a user/STT-provided filename against indexed files in manifest.
+        Handles speech recognition typos like 'ECID_2024_7920.pdf' -> 'ACEID2024_79202.pdf'.
+        """
+        q = (raw_filter or "").strip()
+        if not q:
+            return None
+        known = [Path(k).name for k in self.manifest.get("files", {}).keys()]
+        if not known:
+            return None
+
+        # 1. Exact case-insensitive match
+        for name in known:
+            if name.lower() == q.lower():
+                return name
+
+        # 2. Normalized alphanumeric match (strips underscores, spaces, dashes, extensions)
+        def _norm(s: str) -> str:
+            stem = Path(s).stem.lower()
+            return re.sub(r"[^a-z0-9]+", "", stem)
+
+        q_norm = _norm(q)
+        norm_map = {_norm(name): name for name in known}
+        if q_norm in norm_map:
+            return norm_map[q_norm]
+        for kn, orig in norm_map.items():
+            if q_norm and (q_norm in kn or kn in q_norm):
+                return orig
+
+        # 3. difflib fuzzy match on normalized names (handles missing letters/digits from voice STT)
+        matches = difflib.get_close_matches(q_norm, list(norm_map.keys()), n=1, cutoff=0.45)
+        if matches:
+            return norm_map[matches[0]]
+        return None
+
+    def _run_file_search_call(
+        self,
+        store_name: str,
+        question: str,
+        model: str,
+        effort: str,
+        resolved_filter: Optional[str],
+        known_files: list[str],
+    ) -> RAGResult:
+        from google.genai import types
 
         client = self._get_client()
         fs_kwargs: dict[str, Any] = {"file_search_store_names": [store_name]}
-        if source_filter.strip():
-            safe_f = source_filter.strip().replace('"', "")
+        if resolved_filter:
+            safe_f = resolved_filter.replace('"', "")
             fs_kwargs["metadata_filter"] = f'source_file="{safe_f}"'
 
+        files_hint = ", ".join(known_files[:15])
         prompt = (
-            "Answer the question strictly using the retrieved reference documents. "
-            "If the documents do NOT contain supporting evidence to answer the question, reply with "
-            "exactly 'NOT_FOUND_IN_DOCUMENTS' and nothing else. "
-            "Otherwise give a clear, concise answer (2-3 sentences) and mention page/slide numbers if visible.\n\n"
-            f"Question: {question}"
+            f"Available indexed reference documents: [{files_hint}].\n"
+            "Answer the user's question or summary request thoroughly and accurately using ONLY the retrieved "
+            "reference documents from the File Search store. "
+            "If the user asks to summarize 'the PDF' or 'the document' without a specific name, summarize the "
+            "relevant indexed document(s). "
+            "Reply with exactly 'NOT_FOUND_IN_DOCUMENTS' ONLY if the question is truly unrelated to all indexed documents "
+            "and no retrieved passage supports an answer. "
+            "Keep the answer clear, well-structured (2 to 4 concise sentences for voice), and cite filename and page/slide.\n\n"
+            f"User request: {question}"
         )
         cfg_kwargs: dict[str, Any] = {
             "tools": [types.Tool(file_search=types.FileSearch(**fs_kwargs))],
@@ -421,9 +490,8 @@ class RAGIndexer:
                 continue
             title = getattr(rc, "title", None) or getattr(rc, "uri", None) or "document"
             snippet = (getattr(rc, "text", None) or "").strip()
-            # Try to extract page/slide hint if present in title or custom metadata
             page = getattr(rc, "page_number", None)
-            citations.append({"source": str(title), "page": page, "snippet": snippet[:220]})
+            citations.append({"source": str(title), "page": page, "snippet": snippet[:240]})
 
         if not text or "NOT_FOUND_IN_DOCUMENTS" in text.upper():
             return RAGResult(
@@ -436,3 +504,39 @@ class RAGIndexer:
         if citations:
             self.last_cited_source = citations[0]["source"]
         return RAGResult(found=True, answer=text, citations=citations, model_used=model)
+
+    def query(
+        self,
+        question: str,
+        model: str = "gemini-3.8-flash",
+        effort: str = "MEDIUM",
+        source_filter: str = "",
+    ) -> RAGResult:
+        """Runs a grounded File Search call with fuzzy filename matching and automatic unfiltered retry."""
+        store_name = self.manifest.get("store_name")
+        known_files = [Path(k).name for k in self.manifest.get("files", {}).keys()]
+        if not store_name or not known_files:
+            return RAGResult(
+                found=False,
+                answer="No documents are indexed in the knowledge base yet.",
+                citations=[],
+                model_used=model,
+            )
+
+        resolved_filter = self.resolve_source_filter(source_filter)
+        if source_filter and resolved_filter:
+            print(f"📚 [RAG]: Matched filter '{source_filter}' -> '{resolved_filter}'", flush=True)
+        elif source_filter:
+            print(f"📚 [RAG]: Filter '{source_filter}' had no exact/fuzzy match; searching all {len(known_files)} indexed doc(s).", flush=True)
+
+        # If only 1 file exists and user didn't give an exact filename, enrich generic queries with its name
+        effective_q = question
+        if len(known_files) == 1 and known_files[0].lower() not in question.lower():
+            effective_q = f"{question} (Referencing indexed document: {known_files[0]})"
+
+        res = self._run_file_search_call(store_name, effective_q, model, effort, resolved_filter, known_files)
+        # Automatic unfiltered retry if a metadata filter yielded nothing
+        if (not res.found) and resolved_filter is not None:
+            print(f"📚 [RAG]: Retrying without metadata_filter for broad recall...", flush=True)
+            res = self._run_file_search_call(store_name, effective_q, model, effort, None, known_files)
+        return res

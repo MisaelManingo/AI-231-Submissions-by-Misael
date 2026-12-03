@@ -73,8 +73,14 @@ def test_settings_persistence_and_hot_apply():
 async def test_tool_registry_group_filtering_confirm_and_ack():
     with tempfile.TemporaryDirectory() as td:
         sm = SettingsManager(Path(td) / "s.json")
-        acks = []
-        ctx = ToolContext(settings_mgr=sm, speak_immediate=lambda txt: acks.append(txt))
+        class _DummyIPC:
+            def __init__(self):
+                self.events = []
+            def publish_transcript(self, who, op, text="", citations=None):
+                self.events.append((who, op, text))
+
+        dummy_ipc = _DummyIPC()
+        ctx = ToolContext(settings_mgr=sm, ipc_server=dummy_ipc)
         reg = ToolRegistry(ctx=ctx)
         reg.autodiscover_package("tools")
 
@@ -89,7 +95,7 @@ async def test_tool_registry_group_filtering_confirm_and_ack():
         res = await reg.invoke("generate_image", {"prompt": "a red berry"})
         assert "CONFIRMATION REQUIRED" in res
 
-        # Slow tool emits immediate ack when extended thinking is off
+        # Slow tool emits immediate ack to GUI bubble without interrupting Live session
         @register_tool(name="_test_slow_dummy", group="core", slow=True, ack_phrase="Checking now")
         def _dummy_slow(x: int) -> str:
             """Test slow tool. x: value."""
@@ -98,7 +104,7 @@ async def test_tool_registry_group_filtering_confirm_and_ack():
         reg.load_decorated_tools()
         out = await reg.invoke("_test_slow_dummy", {"x": 42})
         assert out == "val=42"
-        assert "Checking now" in acks
+        assert any("Checking now" in t for _, _, t in dummy_ipc.events)
 
 
 def test_token_cost_tracker():

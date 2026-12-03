@@ -18,7 +18,7 @@ if str(BASE_DIR) not in sys.path:
 
 from rag.indexer import RAGIndexer, RAGResult
 from rag.preprocessor import preprocess_file, safe_extract_zip
-from tools.rag_tools import analyze_table, search_documents
+from tools.rag_tools import analyze_table, list_documents, search_documents
 from tools.registry import ToolContext
 
 
@@ -121,13 +121,18 @@ def test_rag_manifest_incremental_sync_and_citations():
         assert s3["uploaded"] == 1
         assert len(fake.deletes) == 1
 
-        # 4. Query with citations
+        # 4. List documents & fuzzy source_filter resolution (handles voice STT typos)
         ctx = ToolContext(rag_engine=indexer)
+        listed = list_documents(ctx)
+        assert "lecture1.md" in listed
+        assert indexer.resolve_source_filter("lektur_1.md") == "lecture1.md"
+
+        # 5. Query with citations
         ans = search_documents(ctx, "How does gradient descent work?")
         assert "lecture1.pdf, page 3" in ans
         assert "From Reference Documents" in ans
 
-        # 5. Out-of-corpus query triggers explicit web_search fallback instruction
+        # 6. Out-of-corpus query triggers explicit web_search fallback instruction
         fake.next_answer = "NOT_FOUND_IN_DOCUMENTS"
         fake.next_chunks = []
         ans_miss = search_documents(ctx, "Who won yesterday's basketball game?")

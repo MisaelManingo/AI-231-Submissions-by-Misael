@@ -127,6 +127,26 @@ def web_search(ctx: ToolContext, query: str, news: bool = False) -> str:
     )
     if ctx.token_tracker:
         ctx.token_tracker.record_usage_metadata(model, getattr(resp, "usage_metadata", None))
+
+    # Extract grounding web links & publish to GUI Chat + Bubble as clickable links
+    links: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    cand = resp.candidates[0] if getattr(resp, "candidates", None) else None
+    gm = getattr(cand, "grounding_metadata", None) if cand else None
+    for ch in (getattr(gm, "grounding_chunks", None) or []):
+        web = getattr(ch, "web", None)
+        if web is None:
+            continue
+        uri = (getattr(web, "uri", None) or "").strip()
+        title = (getattr(web, "title", None) or uri).strip()
+        if uri and uri.startswith(("http://", "https://")) and uri not in seen_urls:
+            seen_urls.add(uri)
+            links.append({"title": title[:70], "url": uri})
+            if len(links) >= 5:
+                break
+    if links and ctx.ipc is not None:
+        ctx.ipc.publish_event("links", {"heading": f"Web sources ({query[:40]})", "links": links})
+
     text = " ".join((resp.text or "").split())
     return f"[Web Search via {model}] {text[:450]}" if text else "Web search returned no useful result."
 

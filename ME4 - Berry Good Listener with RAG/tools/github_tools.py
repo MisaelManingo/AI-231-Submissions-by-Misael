@@ -88,6 +88,21 @@ def get_cached_git_summary(workspace_dir: Optional[Path] = None) -> dict:
     return dict(_LAST_GITHUB_STATUS)
 
 
+def _ensure_git_identity(target: Path) -> None:
+    """Ensures git user.name and user.email exist in target repo so git commit never fails."""
+    name_chk = _run_safe_gh_git(["git", "config", "user.name"], target)
+    if not name_chk.stdout.strip():
+        _run_safe_gh_git(["git", "config", "user.name", "Misael Andre D. Maningo"], target)
+    email_chk = _run_safe_gh_git(["git", "config", "user.email"], target)
+    if not email_chk.stdout.strip():
+        _run_safe_gh_git(["git", "config", "user.email", "MisaelManingo@users.noreply.github.com"], target)
+
+
+def _publish_link(ctx: ToolContext, heading: str, title: str, url: str) -> None:
+    if ctx is not None and ctx.ipc is not None and url:
+        ctx.ipc.publish_event("links", {"heading": heading, "links": [{"title": title, "url": url}]})
+
+
 @register_tool(
     group="github",
     slow=True,
@@ -106,13 +121,16 @@ def github_create_repo(ctx: ToolContext, project_dir: str, repo_name: str, priva
     target = sb.resolve_path(project_dir, must_exist=True)
     if not (target / ".git").exists():
         _run_safe_gh_git(["git", "init", "-b", "main"], target)
+    _ensure_git_identity(target)
     vis = "--private" if private else "--public"
     res = _run_safe_gh_git(["gh", "repo", "create", repo_name.strip(), vis, "--source=.", "--remote=origin"], target)
     out = scrub_secrets((res.stdout or "") + " " + (res.stderr or "")).strip()
-    if res.returncode != 0:
+    if res.returncode != 0 and "already exists" not in out.lower():
         return f"GitHub create repo failed: {out[:240]}"
-    url = out.splitlines()[0].strip() if out else f"https://github.com/{repo_name}"
-    _LAST_GITHUB_STATUS["repo"] = repo_name
+    url_match = re.search(r"https://github\.com/[^\s]+", out)
+    url = url_match.group(0) if url_match else f"https://github.com/MisaelManingo/{repo_name.strip()}"
+    _LAST_GITHUB_STATUS["repo"] = repo_name.strip()
+    _publish_link(ctx, "GitHub Repository", repo_name.strip(), url)
     return f"Created GitHub repo '{repo_name}' ({url})."
 
 
@@ -132,17 +150,37 @@ def github_commit_and_push(ctx: ToolContext, project_dir: str, commit_message: s
     """
     sb = WorkspaceSandbox(BASE_DIR / "workspace")
     target = sb.resolve_path(project_dir, must_exist=True)
+    br = branch.strip() or "main"
+    if not (target / ".git").exists():
+        _run_safe_gh_git(["git", "init", "-b", br], target)
+    _ensure_git_identity(target)
     _run_safe_gh_git(["git", "add", "-A"], target)
-    _run_safe_gh_git(["git", "commit", "-m", commit_message.strip()], target)
-    res = _run_safe_gh_git(["git", "push", "-u", "origin", branch.strip()], target)
+
+    # Check whether there are staged changes to commit (or no commits yet)
+    status = _run_safe_gh_git(["git", "status", "--porcelain"], target)
+    has_commits = _run_safe_gh_git(["git", "rev-parse", "--verify", "HEAD"], target).returncode == 0
+    if status.stdout.strip() or not has_commits:
+        c_res = _run_safe_gh_git(["git", "commit", "-m", commit_message.strip() or "Update project"], target)
+        if c_res.returncode != 0 and "nothing to commit" not in (c_res.stdout + c_res.stderr).lower():
+            err = scrub_secrets((c_res.stdout or "") + " " + (c_res.stderr or "")).strip()
+            return f"Git commit failed: {err[:240]}"
+
+    # Ensure current branch matches target branch name
+    cur_br = _run_safe_gh_git(["git", "rev-parse", "--abbrev-ref", "HEAD"], target).stdout.strip()
+    if cur_br and cur_br != br and cur_br != "HEAD":
+        _run_safe_gh_git(["git", "branch", "-M", br], target)
+
+    res = _run_safe_gh_git(["git", "push", "-u", "origin", br], target)
     out = scrub_secrets((res.stdout or "") + " " + (res.stderr or "")).strip()
     if res.returncode != 0:
         return f"Git push failed: {out[:240]}"
     url_res = _run_safe_gh_git(["gh", "repo", "view", "--json", "url", "-q", ".url"], target)
     repo_url = scrub_secrets(url_res.stdout.strip()) if url_res.returncode == 0 else ""
     _LAST_GITHUB_STATUS["last_push"] = "OK"
+    if repo_url:
+        _publish_link(ctx, "Pushed to GitHub", project_dir, repo_url)
     ask = f" Ask the user if they would like to open {repo_url} in the browser on the Pi screen." if repo_url else ""
-    return f"Committed and pushed '{project_dir}' to origin/{branch}.{ask}"
+    return f"Committed and pushed '{project_dir}' to origin/{br}.{ask}"
 
 
 @register_tool(
@@ -155,17 +193,28 @@ def github_commit_and_push(ctx: ToolContext, project_dir: str, commit_message: s
 def github_publish_pages(ctx: ToolContext, project_dir: str, branch: str = "main") -> str:
     """
     Enables GitHub Pages on the repository for workspace/<project_dir> and returns the live Pages URL.
+    Automatically ensures local changes are committed and pushed first if needed.
     project_dir: Subfolder inside workspace/ linked to a GitHub remote.
     branch: Branch to publish from (default 'main').
     """
     sb = WorkspaceSandbox(BASE_DIR / "workspace")
     target = sb.resolve_path(project_dir, must_exist=True)
+    br = branch.strip() or "main"
+    _ensure_git_identity(target)
+
+    # Ensure at least one commit is pushed so Pages has a branch to build from
+    has_commits = _run_safe_gh_git(["git", "rev-parse", "--verify", "HEAD"], target).returncode == 0
+    if not has_commits:
+        _run_safe_gh_git(["git", "add", "-A"], target)
+        _run_safe_gh_git(["git", "commit", "-m", "Initial GitHub Pages site"], target)
+        _run_safe_gh_git(["git", "push", "-u", "origin", br], target)
+
     nwo_res = _run_safe_gh_git(["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"], target)
     if nwo_res.returncode != 0 or "/" not in nwo_res.stdout:
-        return "Could not determine GitHub repository nameWithOwner. Push the repo first."
+        return "Could not determine GitHub repository nameWithOwner. Create and push the repo first."
     nwo = nwo_res.stdout.strip()
     owner, repo = nwo.split("/", 1)
-    # POST to enable Pages (never DELETE)
+    # POST to enable Pages (HTTP 409 means already enabled, which is fine)
     _run_safe_gh_git(
         [
             "gh",
@@ -174,7 +223,7 @@ def github_publish_pages(ctx: ToolContext, project_dir: str, branch: str = "main
             "POST",
             f"repos/{nwo}/pages",
             "-f",
-            f"source[branch]={branch.strip()}",
+            f"source[branch]={br}",
             "-f",
             "source[path]=/",
         ],
@@ -182,6 +231,7 @@ def github_publish_pages(ctx: ToolContext, project_dir: str, branch: str = "main
     )
     pages_url = f"https://{owner.lower()}.github.io/{repo}/"
     _LAST_GITHUB_STATUS["pages_url"] = pages_url
+    _publish_link(ctx, "GitHub Pages Site", pages_url, pages_url)
     return (
         f"GitHub Pages enabled for {nwo} at {pages_url}. "
         f"Ask the user if they would like to open {pages_url} in the browser on the Pi screen."

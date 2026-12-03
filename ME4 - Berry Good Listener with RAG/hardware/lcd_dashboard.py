@@ -37,12 +37,12 @@ CGRAM_ICONS: dict[str, tuple[int, list[int]]] = {
 }
 
 ASCII_STATE_BADGE = {
-    "idle": "o",
-    "listening": "*",
-    "thinking": "~",
-    "speaking": ">",
-    "paused": "Z",
-    "error": "!",
+    "idle": "[I]",
+    "listening": "[L]",
+    "thinking": "[T]",
+    "speaking": "[S]",
+    "paused": "[Z]",
+    "error": "[!]",
 }
 
 
@@ -111,27 +111,19 @@ class LCDDashboard:
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._page_cursor = 0
+        # Exclusively claim the 20x4 display so legacy ME3 show_status/update_vu never race I2C writes.
+        # Uses crisp printable ASCII state badges ([I],[L],[T],[S],[Z],[!]) instead of CGRAM writes,
+        # preventing HD44780 CGRAM address-mode corruption (gibberish characters) on PCF8574 backpacks.
+        if hasattr(self.lcd, "dashboard_mode"):
+            self.lcd.dashboard_mode = True
         self._cgram_loaded = False
-        self._init_cgram()
-
-    def _init_cgram(self) -> None:
-        raw_lcd = getattr(self.lcd, "lcd", None)
-        if raw_lcd is not None and not getattr(self.lcd, "mock", True):
-            try:
-                for _state, (slot, bitmap) in CGRAM_ICONS.items():
-                    raw_lcd.create_char(slot, bitmap)
-                self._cgram_loaded = True
-            except Exception:
-                self._cgram_loaded = False
 
     def register_page(self, page_id: int, renderer: Callable[[], list[str]]) -> None:
         self._pages[int(page_id)] = renderer
 
     def _state_glyph(self, state: str) -> str:
         st = (state or "idle").lower()
-        if self._cgram_loaded and st in CGRAM_ICONS:
-            return chr(CGRAM_ICONS[st][0])
-        return ASCII_STATE_BADGE.get(st, "o")
+        return ASCII_STATE_BADGE.get(st, "[I]")
 
     def _get_berry_state(self) -> str:
         if self.agent_ref is not None:
@@ -147,7 +139,7 @@ class LCDDashboard:
 
     def _header(self, title: str, page_id: int) -> str:
         glyph = self._state_glyph(self._get_berry_state())
-        return f"{glyph} {title:<14} P{page_id}"[:20]
+        return f"{glyph} {title:<12} P{page_id}"[:20]
 
     def _render_git_page(self) -> list[str]:
         g = get_cached_git_summary(self.workspace_dir)
