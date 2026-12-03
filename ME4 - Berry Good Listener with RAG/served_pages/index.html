@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Flappy Bird Game</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      margin: 0; padding: 2rem; background: #0f172a; color: #f8fafc;
+    }
+    .container {
+      max-width: 800px; margin: 0 auto; background: #1e293b;
+      padding: 2rem; border-radius: 12px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.3);
+    }
+    h1 { color: #38bdf8; margin-top: 0; }
+    a { color: #38bdf8; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Flappy Bird Game</h1>
+    <div><canvas id="canvas" width="320" height="480"></canvas>
+<script>
+const ctx = canvas.getContext("2d");
+let birdY = 200, birdX = 50, gravity = 1.5, velocity = 0, pipes = [];
+function draw() {
+  ctx.fillStyle = "#70c5ce"; ctx.fillRect(0, 0, 320, 480);
+  velocity += gravity; birdY += velocity;
+  ctx.fillStyle = "yellow"; ctx.fillRect(birdX, birdY, 20, 20);
+  pipes.forEach(p => {
+    p.x -= 2;
+    ctx.fillStyle = "green"; ctx.fillRect(p.x, 0, 50, p.top);
+    ctx.fillRect(p.x, p.top + 100, 50, 480 - p.top - 100);
+  });
+  if (Math.random() < 0.02) pipes.push({x: 320, top: 50 + Math.random() * 200});
+  requestAnimationFrame(draw);
+}
+window.addEventListener("keydown", () => velocity = -10);
+draw();
+</script></div>
+    <hr style="border-color: #334155; margin-top: 2rem;">
+    <p style="font-size: 0.85rem; color: #94a3b8;">Created by ME3 Voice AI Assistant on Raspberry Pi 5</p>
+  </div>
+</body>
+</html>

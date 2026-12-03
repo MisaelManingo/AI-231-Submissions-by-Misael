@@ -1,0 +1,88 @@
+# Raspberry Pi 5 Hardware Pin Allocation Map for Berry Good Listener (ME4)
+# All GPIO numbering uses BCM (Broadcom) pin numbers (3.3V logic).
+# Generated from ME3 hardware drivers (config.py, hardware/displays.py, hardware/leds.py, hardware/alerts.py).
+
+board: Raspberry Pi 5 (8GB)
+logic_voltage: 3.3V
+
+used_by_berry:
+  2:
+    peripheral: 20x4 I2C LCD (PCF8574 @ 0x27)
+    signal: I2C1_SDA
+    physical_pin: 3
+    reserved_for: Berry LCD Dashboard
+  3:
+    peripheral: 20x4 I2C LCD (PCF8574 @ 0x27)
+    signal: I2C1_SCL
+    physical_pin: 5
+    reserved_for: Berry LCD Dashboard
+  5:
+    peripheral: Push Button (active low, internal pull-up)
+    signal: GPIO5
+    physical_pin: 29
+    reserved_for: Alarm silence / hardware barge-in
+  6:
+    peripheral: Active Buzzer
+    signal: GPIO6
+    physical_pin: 31
+    reserved_for: Task completion & alarm notifications (STRICTLY RESERVED)
+  10:
+    peripheral: Grove WS2813 10-NeoPixel Strip (/dev/spidev0.0)
+    signal: SPI0_MOSI
+    physical_pin: 19
+    reserved_for: Smart lights (user code may access ONLY via berry_strip_helper)
+  17:
+    peripheral: Status RGB LED (Common Cathode)
+    signal: RGB_RED
+    physical_pin: 11
+    reserved_for: Berry state indicator
+  22:
+    peripheral: Status RGB LED (Common Cathode)
+    signal: RGB_BLUE
+    physical_pin: 15
+    reserved_for: Berry state indicator
+  23:
+    peripheral: TM1637 4-Digit 7-Segment Display
+    signal: TM1637_CLK
+    physical_pin: 16
+    reserved_for: System clock / countdown timer
+  24:
+    peripheral: TM1637 4-Digit 7-Segment Display
+    signal: TM1637_DIO
+    physical_pin: 18
+    reserved_for: System clock / countdown timer
+  27:
+    peripheral: Status RGB LED (Common Cathode)
+    signal: RGB_GREEN
+    physical_pin: 13
+    reserved_for: Berry state indicator
+
+reserved_system:
+  0: {signal: ID_SD (HAT EEPROM I2C0), physical_pin: 27}
+  1: {signal: ID_SC (HAT EEPROM I2C0), physical_pin: 28}
+  7: {signal: SPI0_CE1, physical_pin: 26}
+  8: {signal: SPI0_CE0 (shared bus with spidev0.0), physical_pin: 24}
+  9: {signal: SPI0_MISO (shared bus with spidev0.0), physical_pin: 21}
+  11: {signal: SPI0_SCLK (shared bus with spidev0.0), physical_pin: 23}
+  14: {signal: UART0_TXD, physical_pin: 8}
+  15: {signal: UART0_RXD, physical_pin: 10}
+
+# Pins safe for user-generated GPIO experiments (enforced by AllowlistedPinFactory)
+free_user_pins:
+  4: {physical_pin: 7, notes: General purpose GPIO / 1-Wire}
+  12: {physical_pin: 32, notes: Hardware PWM0 capable}
+  13: {physical_pin: 33, notes: Hardware PWM1 capable}
+  16: {physical_pin: 36, notes: General purpose GPIO}
+  18: {physical_pin: 12, notes: Hardware PWM0 / PCM CLK}
+  19: {physical_pin: 35, notes: Hardware PWM1 / SPI1 MISO}
+  20: {physical_pin: 38, notes: General purpose GPIO}
+  21: {physical_pin: 40, notes: General purpose GPIO}
+  25: {physical_pin: 22, notes: General purpose GPIO}
+  26: {physical_pin: 37, notes: General purpose GPIO}
+
+# Helper permissions granted to user GPIO scripts
+strip_helper:
+  allowed: true
+  device: /dev/spidev0.0
+  num_leds: 10
+  max_brightness: 100

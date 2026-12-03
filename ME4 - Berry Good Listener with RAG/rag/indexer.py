@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""
+Incremental Multimodal RAG Indexer & Query Engine using Gemini File Search (ME4).
+
+Section 12 features:
+- Watches `knowledge/` via watchdog + SHA-256 manifest (`knowledge/.manifest.json`).
+- Incremental sync: uploads only new or changed files; deletes old document(s) in the
+  File Search store before re-uploading a modified file.
+- Creates/reuses a persistent File Search store backed by `models/gemini-embedding-2`.
+- Parallel uploads via ThreadPoolExecutor(max_workers=3) reporting progress to
+  TaskManager, GUI IPC (`rag_progress`), and LCD dashboard page 5.
+- Queries run immediately even while partial indexing is in progress.
+- Extracts grounding citations (source filename, page/slide, snippet) and flags when
+  documents lack supporting evidence so Berry transparently falls back to web_search.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+from .preprocessor import (
+    ALL_SUPPORTED_EXTS,
+    PreparedArtifact,
+    preprocess_file,
+    safe_extract_zip,
+    sha256_file,
+)
+
+
+EMBEDDING_MODEL = "models/gemini-embedding-2"
+
+
+@dataclass
+class RAGResult:
+    found: bool
+    answer: str
+    citations: list[dict[str, Any]] = field(default_factory=list)
+    model_used: str = ""
+
+    def format_spoken_citations(self) -> str:
+        if not self.citations:
+            return ""
+        seen = []
+        for c in self.citations:
+            src = c.get("source") or "document"
+            pg = c.get("page")
+            label = f"{src}, page {pg}" if pg else src
+            if label not in seen:
+                seen.append(label)
+        return "Per " + "; ".join(seen[:3])
+
+
+class RAGIndexer:
+    """Manages knowledge/ folder watching, manifest hashing, File Search uploads, and queries."""
+
+    def __init__(
+        self,
+        knowledge_dir: Path,
+        api_key: str = "",
+        store_display_name: str = "berry-me4-knowledge",
+        task_mgr=None,
+        ipc_server=None,
+        token_tracker=None,
+        client_override=None,
+    ):
+        self.knowledge_dir = Path(knowledge_dir)
+        self.knowledge_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir = self.knowledge_dir / ".cache"
+        self.manifest_path = self.knowledge_dir / ".manifest.json"
+        self.api_key = api_key or os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY", "")
+        self.store_display_name = store_display_name
+        self.task_mgr = task_mgr
+        self.ipc = ipc_server
+        self.token_tracker = token_tracker
+        self._client = client_override
+
+        self._lock = threading.Lock()
+        self._sync_lock = threading.Lock()
+        self.manifest: dict[str, Any] = {"store_name": None, "files": {}}
+        self._load_manifest()
+
+        self._observer = None
+        self._running = False
+        self.indexing_done = 0
+        self.indexing_total = 0
+        self.indexing_current = ""
+        self.last_cited_source = ""
+
+    def _get_client(self):
+        if self._client is None:
+            from google import genai
+            self._client = genai.Client(api_key=self.api_key)
+        return self._client
+
+    def _load_manifest(self) -> None:
+        if self.manifest_path.exists():
+            try:
+                data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self.manifest = {
+                        "store_name": data.get("store_name"),
+                        "files": data.get("files", {}),
+                    }
+            except Exception:
+                self.manifest = {"store_name": None, "files": {}}
+
+    def _save_manifest(self) -> None:
+        tmp = self.manifest_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.manifest, indent=2), encoding="utf-8")
+        os.replace(tmp, self.manifest_path)
+
+    def ensure_store(self) -> str:
+        """Creates or verifies the Gemini File Search store using models/gemini-embedding-2."""
+        with self._lock:
+            store_name = self.manifest.get("store_name")
+        client = self._get_client()
+        if store_name:
+            try:
+                client.file_search_stores.get(name=store_name)
+                return store_name
+            except Exception:
+                pass
+
+        store = client.file_search_stores.create(
+            config={
+                "display_name": self.store_display_name,
+                "embedding_model": EMBEDDING_MODEL,
+            }
+        )
+        with self._lock:
+            self.manifest["store_name"] = store.name
+            self._save_manifest()
+        print(f"📚 [RAG]: Created File Search store {store.name} ({EMBEDDING_MODEL})", flush=True)
+        return store.name
+
+    def _iter_knowledge_files(self) -> list[Path]:
+        files = []
+        for p in sorted(self.knowledge_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(self.knowledge_dir)
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            if p.suffix.lower() in ALL_SUPPORTED_EXTS:
+                files.append(p)
+        return files
+
+    def _delete_remote_docs(self, doc_names: list[str]) -> None:
+        client = self._get_client()
+        for dname in doc_names:
+            try:
+                client.file_search_stores.documents.delete(name=dname, config={"force": True})
+            except Exception as exc:
+                print(f"⚠️ [RAG]: Could not delete prior doc {dname}: {exc}", flush=True)
+
+    def _upload_artifact(self, store_name: str, art: PreparedArtifact) -> Optional[str]:
+        client = self._get_client()
+        custom_meta = []
+        for k, v in art.metadata.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                custom_meta.append({"key": str(k), "numeric_value": v})
+            else:
+                custom_meta.append({"key": str(k), "string_value": str(v)})
+
+        op = client.file_search_stores.upload_to_file_search_store(
+            file_search_store_name=store_name,
+            file=str(art.upload_path),
+            config={
+                "display_name": art.display_name,
+                "mime_type": art.mime_type,
+                "custom_metadata": custom_meta,
+            },
+        )
+        # Wait for indexing operation completion (bounded)
+        deadline = time.monotonic() + 180.0
+        while not getattr(op, "done", True) and time.monotonic() < deadline:
+            time.sleep(1.5)
+            op = client.operations.get(op)
+        resp = getattr(op, "response", None)
+        doc_name = getattr(resp, "document_name", None) or getattr(op, "name", None)
+        return str(doc_name) if doc_name else None
+
+    def _publish_progress(self, done: int, total: int, current: str = "") -> None:
+        self.indexing_done = done
+        self.indexing_total = total
+        self.indexing_current = current
+        if self.ipc is not None:
+            self.ipc.publish_event(
+                "rag_progress",
+                {"done": done, "total": total, "current": current},
+            )
+
+    def sync_now(self) -> dict[str, int]:
+        """
+        Diffs knowledge/ against manifest, deletes removed/changed docs, and uploads
+        new/changed files in parallel (max 3 workers). Returns summary counts.
+        """
+        if not self.api_key and self._client is None:
+            return {"uploaded": 0, "deleted": 0, "skipped": 0}
+
+        with self._sync_lock:
+            current_files = {
+                str(p.relative_to(self.knowledge_dir)): p
+                for p in self._iter_knowledge_files()
+            }
+            known_files = dict(self.manifest.get("files", {}))
+
+            # 1. Remove deleted files from store & manifest
+            deleted = 0
+            for rel_key in list(known_files.keys()):
+                if rel_key not in current_files:
+                    self._delete_remote_docs(known_files[rel_key].get("doc_names", []))
+                    with self._lock:
+                        self.manifest["files"].pop(rel_key, None)
+                        self._save_manifest()
+                    deleted += 1
+
+            # 2. Identify new or modified files via SHA-256
+            to_upload: list[tuple[str, Path, str, list[str]]] = []
+            skipped = 0
+            for rel_key, path in current_files.items():
+                h = sha256_file(path)
+                prev = known_files.get(rel_key)
+                if prev and prev.get("sha256") == h and prev.get("doc_names"):
+                    skipped += 1
+                    continue
+                old_docs = prev.get("doc_names", []) if prev else []
+                to_upload.append((rel_key, path, h, old_docs))
+
+            if not to_upload:
+                self._publish_progress(skipped, skipped, "Up to date")
+                return {"uploaded": 0, "deleted": deleted, "skipped": skipped}
+
+            store_name = self.ensure_store()
+            total = len(to_upload)
+            done = 0
+            uploaded = 0
+            self._publish_progress(0, total, "Preparing...")
+
+            def _process_one(item: tuple[str, Path, str, list[str]]) -> tuple[str, str, list[str]]:
+                rel_key, path, h, old_docs = item
+                if old_docs:
+                    # Delete old version BEFORE re-uploading modified file
+                    self._delete_remote_docs(old_docs)
+                artifacts = preprocess_file(path, self.cache_dir, extract_images=True)
+                doc_names: list[str] = []
+                for art in artifacts:
+                    dn = self._upload_artifact(store_name, art)
+                    if dn:
+                        doc_names.append(dn)
+                return rel_key, h, doc_names
+
+            with ThreadPoolExecutor(max_workers=3, thread_name_prefix="rag-up") as pool:
+                futs = {pool.submit(_process_one, it): it[0] for it in to_upload}
+                for fut in as_completed(futs):
+                    rel_key = futs[fut]
+                    try:
+                        rk, h, dnames = fut.result()
+                        with self._lock:
+                            self.manifest["files"][rk] = {
+                                "sha256": h,
+                                "doc_names": dnames,
+                                "indexed_at": time.time(),
+                            }
+                            self._save_manifest()
+                        uploaded += 1
+                    except Exception as exc:
+                        print(f"⚠️ [RAG]: Failed indexing {rel_key}: {exc}", flush=True)
+                    finally:
+                        done += 1
+                        self._publish_progress(done, total, rel_key)
+
+            return {"uploaded": uploaded, "deleted": deleted, "skipped": skipped}
+
+    def trigger_sync_background(self, label: str = "Index Knowledge Base") -> None:
+        if self.task_mgr is not None:
+            self.task_mgr.submit(
+                name=label,
+                kind="rag_index",
+                fn=lambda _t: f"Indexed {self.sync_now()}",
+                announce=False,
+            )
+        else:
+            threading.Thread(target=self.sync_now, daemon=True, name="rag-sync").start()
+
+    def import_files(self, paths: list[str]) -> list[Path]:
+        """Copies external user-selected files into knowledge/ and triggers incremental sync."""
+        copied: list[Path] = []
+        for raw in paths:
+            p = Path(raw)
+            if p.is_file() and p.suffix.lower() in ALL_SUPPORTED_EXTS:
+                dst = self.knowledge_dir / p.name
+                shutil.copy2(p, dst)
+                copied.append(dst)
+        if copied:
+            self.trigger_sync_background("Index Added Files")
+        return copied
+
+    def import_zip(self, zip_path: str) -> list[Path]:
+        """Safely extracts a ZIP archive into knowledge/ and triggers incremental sync."""
+        extracted = safe_extract_zip(Path(zip_path), self.knowledge_dir)
+        if extracted:
+            self.trigger_sync_background("Index ZIP Import")
+        return extracted
+
+    def start(self) -> None:
+        """Starts watchdog watcher on knowledge/ and kicks off initial incremental sync."""
+        if self._running:
+            return
+        self._running = True
+        self.trigger_sync_background("Initial RAG Sync")
+        try:
+            from watchdog.events import FileSystemEventHandler
+            from watchdog.observers import Observer
+
+            indexer = self
+
+            class _Handler(FileSystemEventHandler):
+                def __init__(self):
+                    self._last_trigger = 0.0
+
+                def _kick(self, event):
+                    if event.is_directory:
+                        return
+                    p = Path(event.src_path)
+                    if any(part.startswith(".") for part in p.parts):
+                        return
+                    now = time.monotonic()
+                    if now - self._last_trigger > 2.0:
+                        self._last_trigger = now
+                        indexer.trigger_sync_background("RAG Folder Update")
+
+                on_created = _kick
+                on_modified = _kick
+                on_deleted = _kick
+                on_moved = _kick
+
+            obs = Observer()
+            obs.schedule(_Handler(), str(self.knowledge_dir), recursive=True)
+            obs.daemon = True
+            obs.start()
+            self._observer = obs
+            print(f"👀 [RAG]: Watching {self.knowledge_dir} for document changes.", flush=True)
+        except Exception as exc:
+            print(f"⚠️ [RAG]: Watchdog unavailable ({exc}); manual/import sync only.", flush=True)
+
+    def stop(self) -> None:
+        self._running = False
+        if self._observer is not None:
+            try:
+                self._observer.stop()
+                self._observer.join(timeout=2)
+            except Exception:
+                pass
+            self._observer = None
+
+    def query(
+        self,
+        question: str,
+        model: str = "gemini-3.5-flash-lite",
+        effort: str = "MEDIUM",
+        source_filter: str = "",
+    ) -> RAGResult:
+        """Runs a separate Gemini generate_content call grounded in the File Search store."""
+        from google.genai import types
+
+        store_name = self.manifest.get("store_name")
+        if not store_name or not self.manifest.get("files"):
+            return RAGResult(
+                found=False,
+                answer="No documents are indexed in the knowledge base yet.",
+                citations=[],
+                model_used=model,
+            )
+
+        client = self._get_client()
+        fs_kwargs: dict[str, Any] = {"file_search_store_names": [store_name]}
+        if source_filter.strip():
+            safe_f = source_filter.strip().replace('"', "")
+            fs_kwargs["metadata_filter"] = f'source_file="{safe_f}"'
+
+        prompt = (
+            "Answer the question strictly using the retrieved reference documents. "
+            "If the documents do NOT contain supporting evidence to answer the question, reply with "
+            "exactly 'NOT_FOUND_IN_DOCUMENTS' and nothing else. "
+            "Otherwise give a clear, concise answer (2-3 sentences) and mention page/slide numbers if visible.\n\n"
+            f"Question: {question}"
+        )
+        cfg_kwargs: dict[str, Any] = {
+            "tools": [types.Tool(file_search=types.FileSearch(**fs_kwargs))],
+        }
+        try:
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=effort)
+        except Exception:
+            pass
+
+        resp = client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=types.GenerateContentConfig(**cfg_kwargs),
+        )
+        if self.token_tracker:
+            self.token_tracker.record_usage_metadata(model, getattr(resp, "usage_metadata", None))
+
+        text = (resp.text or "").strip()
+        citations: list[dict[str, Any]] = []
+        cand = resp.candidates[0] if getattr(resp, "candidates", None) else None
+        gm = getattr(cand, "grounding_metadata", None) if cand else None
+        chunks = getattr(gm, "grounding_chunks", None) or []
+        for ch in chunks:
+            rc = getattr(ch, "retrieved_context", None)
+            if rc is None:
+                continue
+            title = getattr(rc, "title", None) or getattr(rc, "uri", None) or "document"
+            snippet = (getattr(rc, "text", None) or "").strip()
+            # Try to extract page/slide hint if present in title or custom metadata
+            page = getattr(rc, "page_number", None)
+            citations.append({"source": str(title), "page": page, "snippet": snippet[:220]})
+
+        if not text or "NOT_FOUND_IN_DOCUMENTS" in text.upper():
+            return RAGResult(
+                found=False,
+                answer="No supporting information was found in your reference documents.",
+                citations=[],
+                model_used=model,
+            )
+
+        if citations:
+            self.last_cited_source = citations[0]["source"]
+        return RAGResult(found=True, answer=text, citations=citations, model_used=model)

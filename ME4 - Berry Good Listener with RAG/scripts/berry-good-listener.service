@@ -1,0 +1,16 @@
+[Unit]
+Description=Berry Good Listener w/ RAG (ME4) Voice Assistant & Overlay
+After=graphical-session.target pipewire.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/misael/MEng AI/AI 231/ME 4 - Berry Good Listener with RAG
+Environment=DISPLAY=:0
+Environment=QT_QPA_PLATFORM=xcb
+ExecStart=/home/misael/MEng AI/AI 231/ME 4 - Berry Good Listener with RAG/start_all.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

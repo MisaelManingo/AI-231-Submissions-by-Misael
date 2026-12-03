@@ -1,0 +1,27 @@
+# Secrets & local runtime state
+.env
+assistant_state.json
+berry_settings.json
+benchmark_turns.csv
+*.log
+.lgd-nfy0
+
+# Knowledge & conversation data (user-specific)
+knowledge/.manifest.json
+knowledge/.cache/
+conversations/*.md
+workspace/*
+!workspace/.gitkeep
+
+# Media & recordings
+media/*.mp3
+media/*.wav
+tests/recordings/*.wav
+
+# Python & caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
