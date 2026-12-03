@@ -85,16 +85,19 @@ def play_uri(uri: str, device_id: str) -> bool:
 
 
 def control(action: str, device_id: str) -> bool:
-    """action: pause | resume | next | previous"""
+    """action: pause | stop | resume | next | previous"""
     a = action.lower().strip()
-    if a == "pause":
-        r = _api("PUT", "/me/player/pause", params={"device_id": device_id})
+    if a in ("pause", "stop"):
+        r = _api("PUT", "/me/player/pause", params={"device_id": device_id} if device_id else None)
+        if r.status_code not in (200, 202, 204) and device_id:
+            # Fallback: pause active Spotify device even if device_id changed
+            r = _api("PUT", "/me/player/pause")
     elif a in ("resume", "play"):
-        r = _api("PUT", "/me/player/play", params={"device_id": device_id})
+        r = _api("PUT", "/me/player/play", params={"device_id": device_id} if device_id else None)
     elif a == "next":
-        r = _api("POST", "/me/player/next", params={"device_id": device_id})
+        r = _api("POST", "/me/player/next", params={"device_id": device_id} if device_id else None)
     elif a in ("previous", "prev"):
-        r = _api("POST", "/me/player/previous", params={"device_id": device_id})
+        r = _api("POST", "/me/player/previous", params={"device_id": device_id} if device_id else None)
     else:
         return False
     if r.status_code not in (200, 202, 204):

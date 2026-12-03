@@ -94,6 +94,7 @@ class RAGIndexer:
         self.knowledge_dir.mkdir(parents=True, exist_ok=True)
         self.cache_dir = self.knowledge_dir / ".cache"
         self.manifest_path = self.knowledge_dir / ".manifest.json"
+        self.disabled_path = self.knowledge_dir / ".rag_disabled.json"
         self.api_key = api_key or os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY", "")
         self.store_display_name = store_display_name
         self.task_mgr = task_mgr
@@ -135,6 +136,74 @@ class RAGIndexer:
         tmp = self.manifest_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.manifest, indent=2), encoding="utf-8")
         os.replace(tmp, self.manifest_path)
+
+    def get_disabled_set(self) -> set[str]:
+        """Reads the set of user-disabled relative document paths (shared with offline GUI)."""
+        if not self.disabled_path.exists():
+            return set()
+        try:
+            raw = json.loads(self.disabled_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return {str(x) for x in raw}
+        except Exception:
+            pass
+        return set()
+
+    def _save_disabled_set(self, disabled: set[str]) -> None:
+        tmp = self.disabled_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(sorted(disabled), indent=2), encoding="utf-8")
+        os.replace(tmp, self.disabled_path)
+
+    def set_doc_enabled(self, rel_path: str, enabled: bool) -> None:
+        """Includes or excludes a specific document from RAG search without deleting it."""
+        with self._lock:
+            disabled = self.get_disabled_set()
+            if enabled:
+                disabled.discard(rel_path)
+            else:
+                disabled.add(rel_path)
+            self._save_disabled_set(disabled)
+
+    def delete_document(self, rel_path: str) -> dict[str, Any]:
+        """
+        Permanently removes a document from knowledge/, removes its remote File Search docs
+        (if online), and cleans up manifest & disabled state.
+        """
+        rel_clean = (rel_path or "").strip()
+        if not rel_clean or ".." in Path(rel_clean).parts or Path(rel_clean).is_absolute():
+            return {"ok": False, "error": "Invalid document path."}
+        target = (self.knowledge_dir / rel_clean).resolve()
+        try:
+            target.relative_to(self.knowledge_dir.resolve())
+        except ValueError:
+            return {"ok": False, "error": "Path escapes knowledge directory."}
+
+        remote_deleted = 0
+        remote_error = ""
+        with self._lock:
+            self._load_manifest()
+            entry = self.manifest.get("files", {}).get(rel_clean)
+            doc_names = list(entry.get("doc_names", [])) if entry else []
+
+        if doc_names and (self.api_key or self._client is not None):
+            try:
+                self._delete_remote_docs(doc_names)
+                remote_deleted = len(doc_names)
+            except Exception as exc:
+                remote_error = str(exc)
+
+        if target.exists() and target.is_file():
+            target.unlink()
+
+        with self._lock:
+            self.manifest.get("files", {}).pop(rel_clean, None)
+            self._save_manifest()
+            disabled = self.get_disabled_set()
+            if rel_clean in disabled:
+                disabled.discard(rel_clean)
+                self._save_disabled_set(disabled)
+
+        return {"ok": True, "rel_path": rel_clean, "remote_deleted": remote_deleted, "remote_error": remote_error}
 
     def ensure_store(self) -> str:
         """Creates or verifies the Gemini File Search store using models/gemini-embedding-2."""
@@ -217,20 +286,22 @@ class RAGIndexer:
                 {"done": done, "total": total, "current": current},
             )
 
-    def sync_now(self) -> dict[str, int]:
+    def sync_now(self) -> dict[str, Any]:
         """
         Diffs knowledge/ against manifest, deletes removed/changed docs, and uploads
-        new/changed files in parallel (max 3 workers). Returns summary counts.
+        new/changed files in parallel (max 3 workers). Returns summary counts & errors.
         """
         if not self.api_key and self._client is None:
-            return {"uploaded": 0, "deleted": 0, "skipped": 0}
+            return {"uploaded": 0, "deleted": 0, "skipped": 0, "failed": 0, "errors": ["Missing GEMINI_API_KEY"]}
 
         with self._sync_lock:
+            self._load_manifest()
             current_files = {
                 str(p.relative_to(self.knowledge_dir)): p
                 for p in self._iter_knowledge_files()
             }
             known_files = dict(self.manifest.get("files", {}))
+            errors: list[str] = []
 
             # 1. Remove deleted files from store & manifest
             deleted = 0
@@ -256,12 +327,20 @@ class RAGIndexer:
 
             if not to_upload:
                 self._publish_progress(skipped, skipped, "Up to date")
-                return {"uploaded": 0, "deleted": deleted, "skipped": skipped}
+                return {"uploaded": 0, "deleted": deleted, "skipped": skipped, "failed": 0, "errors": []}
 
-            store_name = self.ensure_store()
+            try:
+                store_name = self.ensure_store()
+            except Exception as exc:
+                err_msg = f"Could not reach Gemini File Search store: {exc}"
+                print(f"⚠️ [RAG]: {err_msg}", flush=True)
+                self._publish_progress(0, len(to_upload), "Error: cannot reach Gemini API")
+                return {"uploaded": 0, "deleted": deleted, "skipped": skipped, "failed": len(to_upload), "errors": [err_msg]}
+
             total = len(to_upload)
             done = 0
             uploaded = 0
+            failed = 0
             self._publish_progress(0, total, "Preparing...")
 
             def _process_one(item: tuple[str, Path, str, list[str]]) -> tuple[str, str, list[str]]:
@@ -292,12 +371,15 @@ class RAGIndexer:
                             self._save_manifest()
                         uploaded += 1
                     except Exception as exc:
-                        print(f"⚠️ [RAG]: Failed indexing {rel_key}: {exc}", flush=True)
+                        failed += 1
+                        err_msg = f"{rel_key}: {exc}"
+                        errors.append(err_msg)
+                        print(f"⚠️ [RAG]: Failed indexing {err_msg}", flush=True)
                     finally:
                         done += 1
                         self._publish_progress(done, total, rel_key)
 
-            return {"uploaded": uploaded, "deleted": deleted, "skipped": skipped}
+            return {"uploaded": uploaded, "deleted": deleted, "skipped": skipped, "failed": failed, "errors": errors}
 
     def trigger_sync_background(self, label: str = "Index Knowledge Base") -> None:
         if self.task_mgr is not None:
@@ -382,9 +464,11 @@ class RAGIndexer:
             self._observer = None
 
     def list_indexed_files(self) -> list[dict[str, Any]]:
-        """Returns metadata for all files present in knowledge/ and their indexing status."""
+        """Returns metadata for all files present in knowledge/, including indexing & enabled status."""
+        self._load_manifest()
         disk_files = self._iter_knowledge_files()
         indexed = self.manifest.get("files", {})
+        disabled = self.get_disabled_set()
         out = []
         for p in disk_files:
             rel = str(p.relative_to(self.knowledge_dir))
@@ -394,19 +478,24 @@ class RAGIndexer:
                 "rel_path": rel,
                 "size_kb": round(p.stat().st_size / 1024.0, 1),
                 "indexed": bool(entry and entry.get("doc_names")),
+                "enabled": rel not in disabled,
                 "doc_count": len(entry.get("doc_names", [])) if entry else 0,
             })
         return out
 
-    def resolve_source_filter(self, raw_filter: str) -> Optional[str]:
+    def resolve_source_filter(self, raw_filter: str, allowed_names: Optional[list[str]] = None) -> Optional[str]:
         """
-        Fuzzy-matches a user/STT-provided filename against indexed files in manifest.
+        Fuzzy-matches a user/STT-provided filename against enabled indexed files in manifest.
         Handles speech recognition typos like 'ECID_2024_7920.pdf' -> 'ACEID2024_79202.pdf'.
         """
         q = (raw_filter or "").strip()
         if not q:
             return None
-        known = [Path(k).name for k in self.manifest.get("files", {}).keys()]
+        if allowed_names is not None:
+            known = list(allowed_names)
+        else:
+            disabled = self.get_disabled_set()
+            known = [Path(k).name for k in self.manifest.get("files", {}).keys() if k not in disabled]
         if not known:
             return None
 
@@ -440,25 +529,24 @@ class RAGIndexer:
         question: str,
         model: str,
         effort: str,
-        resolved_filter: Optional[str],
+        metadata_filter_expr: Optional[str],
         known_files: list[str],
     ) -> RAGResult:
         from google.genai import types
 
         client = self._get_client()
         fs_kwargs: dict[str, Any] = {"file_search_store_names": [store_name]}
-        if resolved_filter:
-            safe_f = resolved_filter.replace('"', "")
-            fs_kwargs["metadata_filter"] = f'source_file="{safe_f}"'
+        if metadata_filter_expr:
+            fs_kwargs["metadata_filter"] = metadata_filter_expr
 
         files_hint = ", ".join(known_files[:15])
         prompt = (
-            f"Available indexed reference documents: [{files_hint}].\n"
+            f"Available enabled reference documents: [{files_hint}].\n"
             "Answer the user's question or summary request thoroughly and accurately using ONLY the retrieved "
             "reference documents from the File Search store. "
             "If the user asks to summarize 'the PDF' or 'the document' without a specific name, summarize the "
-            "relevant indexed document(s). "
-            "Reply with exactly 'NOT_FOUND_IN_DOCUMENTS' ONLY if the question is truly unrelated to all indexed documents "
+            "relevant enabled document(s). "
+            "Reply with exactly 'NOT_FOUND_IN_DOCUMENTS' ONLY if the question is truly unrelated to all enabled documents "
             "and no retrieved passage supports an answer. "
             "Keep the answer clear, well-structured (2 to 4 concise sentences for voice), and cite filename and page/slide.\n\n"
             f"User request: {question}"
@@ -512,31 +600,114 @@ class RAGIndexer:
         effort: str = "MEDIUM",
         source_filter: str = "",
     ) -> RAGResult:
-        """Runs a grounded File Search call with fuzzy filename matching and automatic unfiltered retry."""
+        """Runs a grounded File Search call honoring per-document enabled toggles and fuzzy matching."""
+        self._load_manifest()
         store_name = self.manifest.get("store_name")
-        known_files = [Path(k).name for k in self.manifest.get("files", {}).keys()]
-        if not store_name or not known_files:
+        all_indexed_keys = list(self.manifest.get("files", {}).keys())
+        disabled = self.get_disabled_set()
+        enabled_files = [Path(k).name for k in all_indexed_keys if k not in disabled]
+
+        if not store_name or not all_indexed_keys:
             return RAGResult(
                 found=False,
                 answer="No documents are indexed in the knowledge base yet.",
                 citations=[],
                 model_used=model,
             )
+        if not enabled_files:
+            return RAGResult(
+                found=False,
+                answer="All reference documents are currently disabled in the Knowledge tab.",
+                citations=[],
+                model_used=model,
+            )
 
-        resolved_filter = self.resolve_source_filter(source_filter)
+        has_disabled = len(enabled_files) < len(all_indexed_keys)
+        broad_filter = (
+            " OR ".join(f'source_file="{fn.replace(chr(34), "")}"' for fn in enabled_files)
+            if has_disabled
+            else None
+        )
+
+        resolved_filter = self.resolve_source_filter(source_filter, allowed_names=enabled_files)
         if source_filter and resolved_filter:
             print(f"📚 [RAG]: Matched filter '{source_filter}' -> '{resolved_filter}'", flush=True)
-        elif source_filter:
-            print(f"📚 [RAG]: Filter '{source_filter}' had no exact/fuzzy match; searching all {len(known_files)} indexed doc(s).", flush=True)
+            primary_filter = f'source_file="{resolved_filter.replace(chr(34), "")}"'
+        else:
+            if source_filter:
+                print(
+                    f"📚 [RAG]: Filter '{source_filter}' had no match among enabled docs; searching all {len(enabled_files)} enabled doc(s).",
+                    flush=True,
+                )
+            primary_filter = broad_filter
 
-        # If only 1 file exists and user didn't give an exact filename, enrich generic queries with its name
+        # If only 1 enabled file exists and user didn't give an exact filename, enrich generic queries with its name
         effective_q = question
-        if len(known_files) == 1 and known_files[0].lower() not in question.lower():
-            effective_q = f"{question} (Referencing indexed document: {known_files[0]})"
+        if len(enabled_files) == 1 and enabled_files[0].lower() not in question.lower():
+            effective_q = f"{question} (Referencing enabled document: {enabled_files[0]})"
 
-        res = self._run_file_search_call(store_name, effective_q, model, effort, resolved_filter, known_files)
-        # Automatic unfiltered retry if a metadata filter yielded nothing
-        if (not res.found) and resolved_filter is not None:
-            print(f"📚 [RAG]: Retrying without metadata_filter for broad recall...", flush=True)
-            res = self._run_file_search_call(store_name, effective_q, model, effort, None, known_files)
+        res = self._run_file_search_call(store_name, effective_q, model, effort, primary_filter, enabled_files)
+        # Automatic retry across all enabled docs if a single-file filter yielded nothing
+        if (not res.found) and resolved_filter is not None and primary_filter != broad_filter:
+            print("📚 [RAG]: Retrying across all enabled documents for broad recall...", flush=True)
+            res = self._run_file_search_call(store_name, effective_q, model, effort, broad_filter, enabled_files)
         return res
+
+
+def _check_internet(host: str = "generativelanguage.googleapis.com", port: int = 443, timeout_s: float = 4.0) -> tuple[bool, str]:
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True, "ok"
+    except Exception as exc:
+        return False, f"No internet connection (could not reach {host}: {exc})"
+
+
+def _cli_main() -> None:
+    import argparse
+    from dotenv import load_dotenv
+
+    base_dir = Path(__file__).resolve().parent.parent
+    load_dotenv(base_dir / ".env")
+
+    parser = argparse.ArgumentParser(description="Berry RAG standalone CLI indexer (works before starting Berry).")
+    parser.add_argument("--sync", action="store_true", help="Index new/changed files in knowledge/ now")
+    parser.add_argument("--delete", type=str, default="", help="Delete a document from knowledge/ and File Search")
+    parser.add_argument("--json", action="store_true", help="Output structured JSON summary")
+    args = parser.parse_args()
+
+    api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY", "")
+    kb_dir = base_dir / "knowledge"
+    indexer = RAGIndexer(knowledge_dir=kb_dir, api_key=api_key)
+
+    if args.delete:
+        online, _ = _check_internet(timeout_s=2.5)
+        if not online:
+            indexer.api_key = ""
+        res = indexer.delete_document(args.delete)
+        if args.json:
+            print(json.dumps(res))
+        else:
+            print(res)
+        return
+
+    if args.sync:
+        if not api_key:
+            out = {"ok": False, "offline": False, "error": "GEMINI_API_KEY is missing in .env."}
+            print(json.dumps(out) if args.json else out["error"])
+            raise SystemExit(2)
+        online, msg = _check_internet()
+        if not online:
+            out = {"ok": False, "offline": True, "error": msg}
+            print(json.dumps(out) if args.json else msg)
+            raise SystemExit(3)
+        summary = indexer.sync_now()
+        ok = summary.get("failed", 0) == 0 and not summary.get("errors")
+        out = {"ok": ok, "offline": False, **summary}
+        print(json.dumps(out) if args.json else out)
+        if not ok:
+            raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    _cli_main()

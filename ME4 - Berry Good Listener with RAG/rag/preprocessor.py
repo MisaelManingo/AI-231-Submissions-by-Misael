@@ -230,7 +230,7 @@ def _guess_mime(ext: str) -> str:
         ".pdf": "application/pdf",
         ".md": "text/markdown",
         ".txt": "text/plain",
-        ".csv": "text/csv",
+        ".csv": "text/plain",  # Gemini File Search rejects text/csv; text/plain indexes cleanly
         ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

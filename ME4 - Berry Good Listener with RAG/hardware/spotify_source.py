@@ -14,6 +14,7 @@ import fcntl
 import atexit
 import signal
 import ctypes
+import threading
 import subprocess
 import numpy as np
 from math import gcd
@@ -45,6 +46,7 @@ class SpotifySource:
         self._prev = None
         self._last_data = 0.0
         self._last_start = 0.0
+        self._start_lock = threading.Lock()
         self.chunks_out = 0      # audio blocks delivered so far (tools use it to confirm that sound really started)
         self._log = None
         atexit.register(self.stop)
@@ -55,35 +57,36 @@ class SpotifySource:
 
     def ensure_running(self) -> bool:
         """Starts librespot if it is not running (at most one attempt per 5 s). Safe to call from any worker thread."""
-        if self.alive:
-            return True
-        if time.time() - self._last_start < 5.0:
-            return False
-        self._last_start = time.time()
-        try:
-            if self.log_path:
-                self.log_path.parent.mkdir(parents=True, exist_ok=True)
-                self._log = open(self.log_path, "ab")
-            cmd = [self.binary, "--name", self.device_name, "--cache", self.cache_dir, "--system-cache", self.cache_dir,
-                   "--disable-audio-cache", "--disable-discovery", "--backend", "pipe", "--format", "S16",
-                   "--bitrate", "160", "--volume-ctrl", "fixed", "--initial-volume", "100",
-                   "--enable-volume-normalisation"]
-            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                         stderr=self._log or subprocess.DEVNULL, preexec_fn=_die_with_parent)
-            self._fd = self.proc.stdout.fileno()
-            os.set_blocking(self._fd, False)
-            try:  # small pipe (~93 ms): librespot is throttled by us instead of reading far ahead
-                fcntl.fcntl(self._fd, 1031, 16384)   # F_SETPIPE_SZ
-            except Exception:
-                pass
-            self._buf = bytearray()
-            self._prev = None
-            print(f"🟢 [SPOTIFY]: librespot started as Connect device '{self.device_name}'.", flush=True)
-            return True
-        except Exception as e:
-            print(f"⚠️ [SPOTIFY]: could not start librespot ({type(e).__name__}: {e})", flush=True)
-            self.proc = None
-            return False
+        with self._start_lock:
+            if self.alive:
+                return True
+            if time.time() - self._last_start < 5.0:
+                return self.alive
+            self._last_start = time.time()
+            try:
+                if self.log_path:
+                    self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                    self._log = open(self.log_path, "ab")
+                cmd = [self.binary, "--name", self.device_name, "--cache", self.cache_dir, "--system-cache", self.cache_dir,
+                       "--disable-audio-cache", "--disable-discovery", "--backend", "pipe", "--format", "S16",
+                       "--bitrate", "160", "--volume-ctrl", "fixed", "--initial-volume", "100",
+                       "--enable-volume-normalisation"]
+                self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                             stderr=self._log or subprocess.DEVNULL, preexec_fn=_die_with_parent)
+                self._fd = self.proc.stdout.fileno()
+                os.set_blocking(self._fd, False)
+                try:  # small pipe (~93 ms): librespot is throttled by us instead of reading far ahead
+                    fcntl.fcntl(self._fd, 1031, 16384)   # F_SETPIPE_SZ
+                except Exception:
+                    pass
+                self._buf = bytearray()
+                self._prev = None
+                print(f"🟢 [SPOTIFY]: librespot started as Connect device '{self.device_name}'.", flush=True)
+                return True
+            except Exception as e:
+                print(f"⚠️ [SPOTIFY]: could not start librespot ({type(e).__name__}: {e})", flush=True)
+                self.proc = None
+                return False
 
     def _pull(self):
         """Non-blocking read of what is needed to keep ~2 blocks buffered (never more). Leaving the rest in the pipe is what
@@ -161,9 +164,15 @@ class SoloistSource:
         self._fd = None
         self._buf = bytearray()
         self._last_start = 0.0
+        self._start_lock = threading.Lock()
         self._logs = []
         self.chunks_out = 0
         atexit.register(self.stop)
+
+    def _pw_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        return env
 
     @property
     def alive(self) -> bool:
@@ -179,56 +188,59 @@ class SoloistSource:
 
     def _ensure_sink(self) -> bool:
         """Creates the virtual sink if it is missing (runtime object, no config file; gone after a PipeWire restart)."""
+        env = self._pw_env()
         try:
-            ls = subprocess.run(["pw-cli", "ls", "Node"], capture_output=True, text=True, timeout=5).stdout
+            ls = subprocess.run(["pw-cli", "ls", "Node"], capture_output=True, text=True, timeout=5, env=env).stdout
             if f'"{self.SINK}"' in ls:
                 return True
             subprocess.run(["pw-cli", "create-node", "adapter",
                             "{ factory.name=support.null-audio-sink node.name=" + self.SINK +
                             ' node.description="Berry Spotify (virtual)" media.class=Audio/Sink '
                             "object.linger=true audio.position=[FL,FR] }"],
-                           capture_output=True, text=True, timeout=5)
+                           capture_output=True, text=True, timeout=5, env=env)
             time.sleep(0.5)
-            ls = subprocess.run(["pw-cli", "ls", "Node"], capture_output=True, text=True, timeout=5).stdout
+            ls = subprocess.run(["pw-cli", "ls", "Node"], capture_output=True, text=True, timeout=5, env=env).stdout
             return f'"{self.SINK}"' in ls
         except Exception as e:
             print(f"⚠️ [SPOTIFY]: could not create the virtual sink ({type(e).__name__}: {e})", flush=True)
             return False
 
     def ensure_running(self) -> bool:
-        """Starts the virtual sink, Soloist and the capture if needed (rate-limited to once per 5 s)."""
-        if self.alive and self.cap is not None and self.cap.poll() is None:
-            return True
-        if time.time() - self._last_start < 5.0:
-            return self.alive
-        self._last_start = time.time()
-        try:
-            if not self._ensure_sink():
+        """Starts the virtual sink, Soloist and the capture if needed. Serialized with a lock so prewarm & spotify_play never race."""
+        with self._start_lock:
+            if self.alive and self.cap is not None and self.cap.poll() is None:
+                return True
+            if time.time() - self._last_start < 5.0 and self.alive:
+                return True
+            self._last_start = time.time()
+            env = self._pw_env()
+            try:
+                if not self._ensure_sink():
+                    return False
+                if not self.alive:
+                    cmd = [self.binary, "--device-name", self.device_name, "--api-key", self.api_key,
+                           "--pipewire-device", self.SINK, "--initial-volume", "100",
+                           "--data-dir", self.data_dir, "--cache-dir", self.cache_dir]
+                    self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=self._log("soloist.log"),
+                                                 stderr=subprocess.STDOUT, preexec_fn=_die_with_parent, env=env)
+                    print(f"🟢 [SPOTIFY]: Soloist started as Connect device '{self.device_name}'.", flush=True)
+                if self.cap is None or self.cap.poll() is not None:
+                    self.cap = subprocess.Popen(
+                        ["pw-record", "-a", "--target", self.SINK, "-P", "{ stream.capture.sink=true }", "--rate", "48000",
+                         "--channels", "2", "--format", "s16", "--latency", "40ms", "-"],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        preexec_fn=_die_with_parent, env=env)
+                    self._fd = self.cap.stdout.fileno()
+                    os.set_blocking(self._fd, False)
+                    try:
+                        fcntl.fcntl(self._fd, 1031, 16384)
+                    except Exception:
+                        pass
+                    self._buf = bytearray()
+                return self.alive
+            except Exception as e:
+                print(f"⚠️ [SPOTIFY]: could not start Soloist ({type(e).__name__}: {e})", flush=True)
                 return False
-            if not self.alive:
-                cmd = [self.binary, "--device-name", self.device_name, "--api-key", self.api_key,
-                       "--pipewire-device", self.SINK, "--initial-volume", "100",
-                       "--data-dir", self.data_dir, "--cache-dir", self.cache_dir]
-                self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=self._log("soloist.log"),
-                                             stderr=subprocess.STDOUT, preexec_fn=_die_with_parent)
-                print(f"🟢 [SPOTIFY]: Soloist started as Connect device '{self.device_name}'.", flush=True)
-            if self.cap is None or self.cap.poll() is not None:
-                self.cap = subprocess.Popen(
-                    ["pw-record", "-a", "--target", self.SINK, "-P", "{ stream.capture.sink=true }", "--rate", "48000",
-                     "--channels", "2", "--format", "s16", "--latency", "40ms", "-"],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    preexec_fn=_die_with_parent)
-                self._fd = self.cap.stdout.fileno()
-                os.set_blocking(self._fd, False)
-                try:
-                    fcntl.fcntl(self._fd, 1031, 16384)
-                except Exception:
-                    pass
-                self._buf = bytearray()
-            return self.alive
-        except Exception as e:
-            print(f"⚠️ [SPOTIFY]: could not start Soloist ({type(e).__name__}: {e})", flush=True)
-            return False
 
     def read_chunk(self):
         """float32 (FRAMES_OUT, 2) at 48 kHz, or None (no audio / silence). Writer thread only."""

@@ -32,6 +32,7 @@ class BerrySettings:
     redundancy_confirmation: bool = True
     live_transcription: bool = True
     wake_word_enabled: bool = True
+    dark_mode: bool = False
 
     # Model dropdowns (Tier 1 cost-conscious defaults)
     coding_model: str = "gemini-3.8-flash"
@@ -90,7 +91,7 @@ class BerrySettings:
         if self.search_model not in VALID_TEXT_MODELS:
             self.search_model = "gemini-3.8-flash"
         if self.rag_model not in VALID_TEXT_MODELS:
-            self.rag_model = "gemini-3.5-flash-lite"
+            self.rag_model = "gemini-3.8-flash"
         if self.image_model not in VALID_IMAGE_MODELS:
             self.image_model = "gemini-3.1-flash-lite-image"
         if self.audio_model not in VALID_AUDIO_MODELS:
@@ -161,6 +162,10 @@ class SettingsManager:
                 except Exception as exc:
                     print(f"⚠️ [SETTINGS LISTENER]: {exc}", flush=True)
         return changed
+
+    def reset_defaults(self) -> set[str]:
+        """Resets all settings to BerrySettings() defaults, persists, and notifies subscribers."""
+        return self.update(asdict(BerrySettings()))
 
     def to_dict(self) -> dict[str, Any]:
         with self._lock:

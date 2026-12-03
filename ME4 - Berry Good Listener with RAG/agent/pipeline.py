@@ -133,6 +133,32 @@ class BerryLiveService(GeminiLiveLLMService):
         except Exception as exc:
             print(f"⚠️ [BERRY LIVE]: Could not inject spoken notice ({exc})", flush=True)
 
+    async def send_user_text_prompt(self, text: str) -> None:
+        """Sends a typed user chat prompt directly into the active Gemini Live session."""
+        clean = (text or "").strip()
+        if not self._session or not clean:
+            return
+        try:
+            if self.conv_logger:
+                self.conv_logger.log_user(clean)
+            if self.hw_mgr:
+                self.hw_mgr.on_thinking("Thinking...")
+            if self.publisher:
+                self.publisher.publish_state("thinking")
+            # Use realtime_input text when ready (synchronized with audio); fall back to client_content
+            if getattr(self, "_ready_for_realtime_input", False):
+                await self._session.send_realtime_input(text=clean)
+            else:
+                await self._session.send_client_content(
+                    turns=gtypes.Content(role="user", parts=[gtypes.Part(text=clean)]),
+                    turn_complete=True,
+                )
+            self._last_io = time.monotonic()
+        except Exception as exc:
+            print(f"⚠️ [BERRY LIVE]: Could not send typed prompt ({exc})", flush=True)
+            if self.publisher:
+                self.publisher.publish_event("notice", {"text": f"Could not send text prompt: {exc}"})
+
     async def _connection_task_handler(self, config):
         # 1. Enable Context Window Compression (sliding window)
         config.context_window_compression = gtypes.ContextWindowCompressionConfig(
@@ -511,12 +537,41 @@ class FullDuplexVoiceAgent:
                 self.power_ctrl.pause("gui")
         elif cmd == "update_settings":
             self.settings_mgr.update(msg.get("settings") or {})
+        elif cmd == "reset_settings":
+            self.settings_mgr.reset_defaults()
+            self.ipc.publish_event("settings", {"settings": self.settings_mgr.to_dict()})
+            self.ipc.publish_event("notice", {"text": "All settings reset to defaults."})
         elif cmd == "cancel_task":
             self.task_mgr.cancel(msg.get("task_id", ""))
         elif cmd == "import_files" and self.rag_engine:
             self.rag_engine.import_files(msg.get("paths") or [])
         elif cmd == "import_zip" and self.rag_engine:
             self.rag_engine.import_zip(msg.get("path", ""))
+        elif cmd == "rag_sync_now" and self.rag_engine:
+            def _do_sync(_t):
+                res = self.rag_engine.sync_now()
+                if res.get("failed", 0) > 0 or res.get("errors"):
+                    err_txt = "; ".join(res.get("errors") or ["Unknown indexing error"])
+                    self.ipc.publish_event("rag_sync_done", {"ok": False, "error": err_txt, **res})
+                    return f"RAG sync failed: {err_txt}"
+                self.ipc.publish_event("rag_sync_done", {"ok": True, **res})
+                return f"RAG synced: {res.get('uploaded', 0)} new, {res.get('skipped', 0)} up to date"
+            self.task_mgr.submit(name="Manual RAG Index", kind="rag_index", fn=_do_sync, announce=False)
+        elif cmd == "rag_set_enabled" and self.rag_engine:
+            self.rag_engine.set_doc_enabled(str(msg.get("rel_path", "")), bool(msg.get("enabled", True)))
+        elif cmd == "rag_delete_doc" and self.rag_engine:
+            rel = str(msg.get("rel_path", ""))
+            def _do_del(_t):
+                res = self.rag_engine.delete_document(rel)
+                self.ipc.publish_event("rag_deleted", res)
+                return f"Deleted {rel}" if res.get("ok") else f"Delete failed: {res.get('error')}"
+            self.task_mgr.submit(name=f"Delete {Path(rel).name}", kind="rag_index", fn=_do_del, announce=False)
+        elif cmd == "send_text":
+            txt = str(msg.get("text", "")).strip()
+            if txt and self.llm and self._loop:
+                if self.power_ctrl.state == PowerState.PAUSED:
+                    self.power_ctrl.wake("typed_chat")
+                asyncio.run_coroutine_threadsafe(self.llm.send_user_text_prompt(txt), self._loop)
         elif cmd == "shutdown":
             self.power_ctrl.stop("gui_stop_button")
 

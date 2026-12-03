@@ -139,6 +139,43 @@ def test_rag_manifest_incremental_sync_and_citations():
         assert "NOT FOUND IN DOCUMENTS" in ans_miss
         assert "web_search" in ans_miss
 
+        # 7. Per-document enable/disable toggle and permanent delete
+        indexer.set_doc_enabled("lecture1.md", False)
+        listed_dis = list_documents(ctx)
+        assert "DISABLED" in listed_dis and "0 enabled" in listed_dis
+        res_dis = indexer.query("What is Adam?")
+        assert not res_dis.found and "disabled" in res_dis.answer.lower()
+
+        indexer.set_doc_enabled("lecture1.md", True)
+        del_res = indexer.delete_document("lecture1.md")
+        assert del_res["ok"] and not f1.exists()
+        assert "lecture1.md" not in indexer.manifest["files"]
+
+
+def test_csv_uses_text_plain_mime_for_file_search():
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "metrics.csv"
+        p.write_text("a,b\n1,2\n", encoding="utf-8")
+        arts = preprocess_file(p, Path(td) / ".cache", extract_images=False)
+        assert len(arts) == 1
+        assert arts[0].mime_type == "text/plain"
+
+
+def test_settings_reset_defaults():
+    from core.settings import BerrySettings, SettingsManager
+
+    with tempfile.TemporaryDirectory() as td:
+        mgr = SettingsManager(Path(td) / "settings.json")
+        mgr.update({"rag_model": "gemini-4-hydrogen", "maps_grounding": True, "lcd_pages": [4, 5]})
+        assert mgr.current.rag_model == "gemini-4-hydrogen"
+        assert mgr.current.maps_grounding is True
+
+        mgr.reset_defaults()
+        defaults = BerrySettings()
+        assert mgr.current.rag_model == defaults.rag_model
+        assert mgr.current.maps_grounding == defaults.maps_grounding
+        assert mgr.current.lcd_pages == defaults.lcd_pages
+
 
 def test_analyze_table_exact_math_and_citations():
     kb = BASE_DIR / "knowledge"

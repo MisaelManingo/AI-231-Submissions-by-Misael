@@ -184,10 +184,16 @@ def create_mcp_server(hardware_manager=None):
         elif act == "pause":
             if mp:
                 mp.pause()
+                stop_sp = getattr(mp, "pause_spotify_hook", None)
+                if callable(stop_sp):
+                    stop_sp()
             return "Music paused."
         elif act == "stop":
             if mp:
                 mp.stop()
+                stop_sp = getattr(mp, "pause_spotify_hook", None)
+                if callable(stop_sp):
+                    stop_sp()
             return "Music stopped."
         elif act == "next":
             if mp:

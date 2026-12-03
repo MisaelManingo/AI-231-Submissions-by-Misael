@@ -66,7 +66,7 @@ _SPEC_EDGES_HZ = np.geomspace(120.0, 7200.0, 13)
 
 
 def compute_spectrum_12(samples_16k: np.ndarray, sample_rate: int = 16000) -> list[float]:
-    """Computes 12 normalized [0.0..1.0] log-spaced magnitude bins from a 32 ms frame."""
+    """Computes 12 perceptually boosted [0.0..1.0] log-spaced magnitude bins from a 32 ms frame."""
     n = len(samples_16k)
     if n < 64:
         return [0.0] * 12
@@ -77,8 +77,11 @@ def compute_spectrum_12(samples_16k: np.ndarray, sample_rate: int = 16000) -> li
     for i in range(12):
         mask = (freqs >= _SPEC_EDGES_HZ[i]) & (freqs < _SPEC_EDGES_HZ[i + 1])
         val = float(np.sqrt(np.mean(mag[mask] ** 2))) if np.any(mask) else 0.0
-        # Soft log compression for readable visual bars
-        norm = float(np.clip(np.log1p(val * 45.0) / np.log1p(8.0), 0.0, 1.0))
+        # Slight high-band lift + aggressive perceptual boost so AEC-calibrated mic speech pops visually
+        band_lift = 1.0 + 0.14 * i
+        clean_v = max(0.0, val - 0.00035) * band_lift
+        norm = float(np.clip(np.log1p(clean_v * 260.0) / np.log1p(4.2), 0.0, 1.0))
+        norm = float(np.clip(norm ** 0.72, 0.0, 1.0)) if norm > 0.0 else 0.0
         bins.append(round(norm, 3))
     return bins
 

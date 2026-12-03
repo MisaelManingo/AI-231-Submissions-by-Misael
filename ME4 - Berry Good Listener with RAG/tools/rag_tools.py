@@ -28,11 +28,20 @@ def list_documents(ctx: ToolContext) -> str:
     files = ctx.rag_engine.list_indexed_files()
     if not files:
         return "The knowledge/ folder currently has no supported documents."
-    lines = [
-        f"{f['filename']} ({f['size_kb']} KB, {'indexed' if f['indexed'] else 'indexing...'})"
-        for f in files
-    ]
-    return f"Knowledge base documents ({len(files)}): " + "; ".join(lines) + "."
+    lines = []
+    enabled_count = 0
+    for f in files:
+        en = f.get("enabled", True)
+        if en:
+            enabled_count += 1
+        idx_lbl = "indexed" if f["indexed"] else "not indexed"
+        en_lbl = "enabled" if en else "DISABLED"
+        lines.append(f"{f['filename']} ({f['size_kb']} KB, {idx_lbl}, {en_lbl})")
+    return (
+        f"Knowledge base documents ({len(files)} total, {enabled_count} enabled for RAG): "
+        + "; ".join(lines)
+        + "."
+    )
 
 
 @register_tool(
@@ -133,6 +142,15 @@ def analyze_table(
         path = _resolve_table_path(filename, roots)
     except Exception as exc:
         return f"Table error: {exc}"
+
+    # Honor per-document disabled toggle when the table is inside knowledge/
+    kb_root = (BASE_DIR / "knowledge").resolve()
+    try:
+        rel_kb = str(path.resolve().relative_to(kb_root))
+        if ctx.rag_engine is not None and rel_kb in ctx.rag_engine.get_disabled_set():
+            return f"Table '{path.name}' is currently disabled in the Knowledge tab. Enable its checkbox to query it."
+    except ValueError:
+        pass
 
     ext = path.suffix.lower()
     if ext not in (".csv", ".xlsx", ".xls"):

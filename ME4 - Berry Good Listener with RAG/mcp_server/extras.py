@@ -244,15 +244,28 @@ def register_extras(mcp, hardware_manager=None):
                     hdmi.spotify = SpotifySource(LIBRESPOT_BIN, LIBRESPOT_CACHE_DIR, SPOTIFY_DEVICE_NAME,
                                                  log_path=logs / "librespot.log")
                 mp.on_play_hook = _local_music_started
+                mp.pause_spotify_hook = _stop_spotify_sync
             return mp, hdmi
 
-        def _bg_pause():
+        def _stop_spotify_sync():
+            """Immediately pauses Spotify playback (called by control_media stop/pause as well as local music start)."""
+            _sp["playing"] = False
             try:
-                dev = sp_web.find_device(SPOTIFY_DEVICE_NAME, 0)
-                if dev:
-                    sp_web.control("pause", dev)
+                dev = sp_web.find_device(SPOTIFY_DEVICE_NAME, 0) or ""
+                sp_web.control("pause", dev)
             except Exception as e:
                 print(f"⚠️ [SPOTIFY]: pause failed ({type(e).__name__}): {str(e)[:120]}", flush=True)
+            try:
+                mp = getattr(hardware_manager, "music_player", None)
+                hdmi = getattr(mp, "hdmi", None)
+                src = getattr(hdmi, "spotify", None)
+                if src is not None and hasattr(src, "_buf"):
+                    src._buf.clear()
+            except Exception:
+                pass
+
+        def _bg_pause():
+            _stop_spotify_sync()
 
         def _local_music_started():
             """Local music and Spotify never play together: starting local music pauses Spotify (in the background)."""
@@ -287,6 +300,13 @@ def register_extras(mcp, hardware_manager=None):
                 hardware_manager.on_thinking("Spotify...")
             try:
                 att = _attach()
+                if not att:
+                    # HDMI speaker may still be initializing right after startup; wait briefly
+                    for _ in range(10):
+                        time.sleep(0.4)
+                        att = _attach()
+                        if att:
+                            break
                 if not att or not att[1].spotify.ensure_running():
                     return _UNAVAIL
                 mp, _hdmi = att
@@ -294,7 +314,7 @@ def register_extras(mcp, hardware_manager=None):
                 if not items:
                     return f"No Spotify match for '{query}'. Tell the user briefly."
                 top = items[0]
-                dev = sp_web.find_device(SPOTIFY_DEVICE_NAME, 10.0)
+                dev = sp_web.find_device(SPOTIFY_DEVICE_NAME, 12.0)
                 if not dev:
                     return (f"Found '{top['title']}' by {top['artist']} but Spotify's player is not ready yet. "
                             "Tell the user to try again in a few seconds.")
@@ -321,23 +341,25 @@ def register_extras(mcp, hardware_manager=None):
         @mcp.tool()
         def spotify_control(action: str) -> str:
             """
-            Controls Spotify playback. action: 'pause', 'resume', 'next' or 'previous'.
-            Use only when the user clearly refers to the Spotify song (pause it, skip it, go back, continue it).
+            Controls Spotify playback. action: 'pause', 'stop', 'resume', 'next' or 'previous'.
+            Use whenever the user wants to pause, stop, skip, go back, or resume Spotify music.
             """
             try:
                 att = _attach()
                 if not att:
                     return _UNAVAIL
                 mp, _hdmi = att
-                dev = sp_web.find_device(SPOTIFY_DEVICE_NAME, 0)
-                if not dev:
-                    return "Spotify is not playing anything right now. Tell the user briefly."
+                dev = sp_web.find_device(SPOTIFY_DEVICE_NAME, 0) or ""
                 a = action.lower().strip()
                 if a in ("resume", "play", "next", "previous", "prev"):
+                    if not dev:
+                        return "Spotify is not active right now. Tell the user briefly."
                     mp.pause()   # keep local music off while Spotify runs
                 ok = sp_web.control(a, dev)
                 if ok:
-                    _sp["playing"] = a != "pause"
+                    _sp["playing"] = a not in ("pause", "stop")
+                    if a in ("pause", "stop") and hasattr(att[1].spotify, "_buf"):
+                        att[1].spotify._buf.clear()
                     return f"Spotify: {a} done. Tell the user in a few words."
                 return "That Spotify control did not work (nothing active?). Tell the user briefly."
             except Exception as e:

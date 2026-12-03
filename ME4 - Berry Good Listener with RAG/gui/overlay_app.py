@@ -78,28 +78,265 @@ SUPPORTED_KB_EXTS = {".pdf", ".docx", ".pptx", ".md", ".txt", ".csv", ".xlsx", "
 _URL_RE = re.compile(r"(https?://[^\s<>\"')]+)")
 
 
-def linkify_html(text: str) -> str:
+def linkify_html(text: str, link_color: str = HEX_RED) -> str:
     esc = html.escape(text)
-    return _URL_RE.sub(r'<a href="\1" style="color:#C51A4A; text-decoration:underline;">\1</a>', esc)
+    return _URL_RE.sub(rf'<a href="\1" style="color:{link_color}; text-decoration:underline;">\1</a>', esc)
+
+
+THEME_LIGHT = {
+    "dark": False,
+    "bg": "#FFFFFF",
+    "surface": "#F9E8ED",
+    "surface_alt": "#FCEFF3",
+    "input_bg": "#FFFFFF",
+    "border": "#F1D4DD",
+    "text": "#1A2126",
+    "muted": "#4B5563",
+    "accent": "#C51A4A",
+    "accent_hover": "#9F1239",
+    "rose": "#E87092",
+    "teal": "#1E88A8",
+    "green": "#15803D",
+    "green_hover": "#166534",
+    "link": "#C51A4A",
+    "sel_bg": "#F9D6E0",
+    "sel_text": "#1A2126",
+    "user_bubble_bg": "rgba(249, 232, 237, 248)",
+    "berry_bubble_bg": "rgba(255, 255, 255, 250)",
+    "dock_active": "#FFFFFF",
+    "dock_inactive": "#F3F4F6",
+    "btn_text": "#1A2126",
+    "btn_hover_bg": "#E87092",
+    "btn_hover_text": "#FFFFFF",
+}
+
+THEME_DARK = {
+    "dark": True,
+    "bg": "#13161C",
+    "surface": "#1E2430",
+    "surface_alt": "#262D3B",
+    "input_bg": "#181C24",
+    "border": "#364054",
+    "text": "#F3F4F6",
+    "muted": "#A8B3C5",
+    "accent": "#F43F6E",
+    "accent_hover": "#E11D48",
+    "rose": "#FB7185",
+    "teal": "#38BDF8",
+    "green": "#16A34A",
+    "green_hover": "#15803D",
+    "link": "#FF7AA2",
+    "sel_bg": "#4A1E33",
+    "sel_text": "#FFFFFF",
+    "user_bubble_bg": "rgba(42, 22, 33, 250)",
+    "berry_bubble_bg": "rgba(20, 25, 34, 250)",
+    "dock_active": "#1E2430",
+    "dock_inactive": "#111318",
+    "btn_text": "#F3F4F6",
+    "btn_hover_bg": "#F43F6E",
+    "btn_hover_text": "#FFFFFF",
+}
+
+
+def build_stylesheet(t: dict) -> str:
+    return f"""
+QWidget#ExpandedRoot, QDialog, QMessageBox {{
+    background-color: {t['bg']};
+    border: 1.5px solid {t['border']};
+    border-radius: 14px;
+    color: {t['text']};
+    font-family: "Roboto Mono", "DejaVu Sans", sans-serif;
+    font-size: 12px;
+}}
+QScrollArea, QScrollArea > QWidget > QWidget {{
+    background-color: {t['bg']};
+    color: {t['text']};
+    border: none;
+}}
+QTabWidget::pane {{
+    border: 1px solid {t['border']};
+    border-radius: 8px;
+    background: {t['bg']};
+    padding: 4px;
+}}
+QTabBar::tab {{
+    background: {t['surface']};
+    color: {t['text']};
+    border: 1px solid {t['border']};
+    border-bottom: none;
+    padding: 7px 12px;
+    margin-right: 3px;
+    border-top-left-radius: 7px;
+    border-top-right-radius: 7px;
+    font-weight: 700;
+    font-size: 11.5px;
+}}
+QTabBar::tab:selected {{
+    background: {t['accent']};
+    color: #FFFFFF;
+    border-color: {t['accent']};
+}}
+QPushButton {{
+    background-color: {t['surface']};
+    color: {t['btn_text']};
+    border: 1px solid {t['border']};
+    border-radius: 7px;
+    padding: 6px 11px;
+    font-weight: 700;
+    font-size: 11.5px;
+}}
+QPushButton:hover {{
+    background-color: {t['btn_hover_bg']};
+    color: {t['btn_hover_text']};
+    border-color: {t['btn_hover_bg']};
+}}
+QPushButton:disabled {{
+    opacity: 0.5;
+    color: {t['muted']};
+}}
+QPushButton#PrimaryBtn {{
+    background-color: {t['accent']};
+    color: #FFFFFF;
+    border: none;
+}}
+QPushButton#PrimaryBtn:hover {{
+    background-color: {t['accent_hover']};
+}}
+QPushButton#StartBtn {{
+    background-color: {t['green']};
+    color: #FFFFFF;
+    border: none;
+}}
+QPushButton#StartBtn:hover {{
+    background-color: {t['green_hover']};
+}}
+QPushButton#StopBtn {{
+    background-color: {t['accent']};
+    color: #FFFFFF;
+    border: none;
+}}
+QPushButton#StopBtn:hover {{
+    background-color: {t['accent_hover']};
+}}
+QPushButton#DangerBtn {{
+    background-color: {t['surface']};
+    color: {t['accent']};
+    border: 1.5px solid {t['accent']};
+}}
+QPushButton#DangerBtn:hover {{
+    background-color: {t['accent']};
+    color: #FFFFFF;
+}}
+QComboBox, QLineEdit, QTextEdit, QTextBrowser, QListWidget {{
+    background-color: {t['input_bg']};
+    border: 1px solid {t['border']};
+    border-radius: 6px;
+    padding: 5px;
+    color: {t['text']};
+    font-size: 12px;
+    selection-background-color: {t['sel_bg']};
+    selection-color: {t['sel_text']};
+}}
+QComboBox::drop-down {{
+    border: none;
+    width: 22px;
+}}
+QComboBox QAbstractItemView {{
+    background-color: {t['surface']};
+    color: {t['text']};
+    border: 1px solid {t['border']};
+    selection-background-color: {t['accent']};
+    selection-color: #FFFFFF;
+}}
+QListWidget::item {{
+    padding: 4px 6px;
+    border-radius: 4px;
+}}
+QListWidget::item:selected {{
+    background-color: {t['sel_bg']};
+    color: {t['sel_text']};
+}}
+QCheckBox {{
+    color: {t['text']};
+    font-size: 11.5px;
+    spacing: 7px;
+}}
+QCheckBox::indicator {{
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1.5px solid {t['border']};
+    background: {t['input_bg']};
+}}
+QCheckBox::indicator:checked {{
+    background: {t['accent']};
+    border-color: {t['accent']};
+}}
+QLabel {{
+    color: {t['text']};
+    font-size: 11.5px;
+}}
+QProgressBar {{
+    border: 1px solid {t['border']};
+    border-radius: 5px;
+    text-align: center;
+    background: {t['surface']};
+    color: {t['text']};
+    height: 18px;
+    font-size: 11px;
+    font-weight: 700;
+}}
+QProgressBar::chunk {{
+    background-color: {t['accent']};
+    border-radius: 4px;
+}}
+QMenu {{
+    background-color: {t['surface']};
+    color: {t['text']};
+    border: 1px solid {t['border']};
+    padding: 4px;
+}}
+QMenu::item:selected {{
+    background-color: {t['accent']};
+    color: #FFFFFF;
+}}
+QScrollBar:vertical {{
+    background: {t['bg']};
+    width: 10px;
+    border-radius: 5px;
+}}
+QScrollBar::handle:vertical {{
+    background: {t['border']};
+    min-height: 24px;
+    border-radius: 5px;
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    height: 0px;
+}}
+"""
+
+
+DEFAULT_SETTINGS_DICT = {
+    "redundancy_confirmation": True,
+    "live_transcription": True,
+    "wake_word_enabled": True,
+    "dark_mode": False,
+    "rag_model": "gemini-3.8-flash",
+    "coding_model": "gemini-3.8-flash",
+    "search_model": "gemini-3.8-flash",
+    "image_model": "gemini-3.1-flash-lite-image",
+    "audio_model": "lyria-3-clip-preview",
+    "effort_level": "MEDIUM",
+    "live_extended_thinking": False,
+    "rag_enabled": True,
+    "maps_grounding": False,
+    "computer_use": False,
+    "lcd_pages": [1, 2, 3],
+}
 
 
 def load_settings_disk() -> dict:
-    defaults = {
-        "redundancy_confirmation": True,
-        "live_transcription": True,
-        "wake_word_enabled": True,
-        "rag_model": "gemini-3.8-flash",
-        "coding_model": "gemini-3.8-flash",
-        "search_model": "gemini-3.8-flash",
-        "image_model": "gemini-3.1-flash-lite-image",
-        "audio_model": "lyria-3-clip-preview",
-        "effort_level": "MEDIUM",
-        "live_extended_thinking": False,
-        "rag_enabled": True,
-        "maps_grounding": False,
-        "computer_use": False,
-        "lcd_pages": [1, 2, 3],
-    }
+    defaults = dict(DEFAULT_SETTINGS_DICT)
     if SETTINGS_PATH.exists():
         try:
             raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
@@ -117,6 +354,77 @@ def save_settings_disk(patch: dict) -> dict:
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     os.replace(tmp, SETTINGS_PATH)
     return data
+
+
+def reset_settings_disk() -> dict:
+    data = dict(DEFAULT_SETTINGS_DICT)
+    tmp = SETTINGS_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, SETTINGS_PATH)
+    return data
+
+
+def _rag_disabled_path() -> Path:
+    return BASE_DIR / "knowledge" / ".rag_disabled.json"
+
+
+def load_rag_disabled_disk() -> set[str]:
+    p = _rag_disabled_path()
+    if not p.exists():
+        return set()
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return {str(x) for x in raw}
+    except Exception:
+        pass
+    return set()
+
+
+def save_rag_disabled_disk(disabled: set[str]) -> None:
+    p = _rag_disabled_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sorted(disabled), indent=2), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+class OfflineRagWorker(QtCore.QThread):
+    """Runs standalone rag.indexer CLI inside ~/AI_231_venv without blocking the Qt UI."""
+
+    finished_json = QtCore.pyqtSignal(dict)
+
+    def __init__(self, cli_args: list[str], parent=None):
+        super().__init__(parent)
+        self.cli_args = cli_args
+
+    def run(self):
+        py_bin = str(VENV_PYTHON) if VENV_PYTHON.exists() else sys.executable
+        try:
+            proc = subprocess.run(
+                [py_bin, "-m", "rag.indexer", *self.cli_args],
+                cwd=str(BASE_DIR),
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+            payload = None
+            for ln in reversed(lines):
+                if ln.startswith("{") and ln.endswith("}"):
+                    try:
+                        payload = json.loads(ln)
+                        break
+                    except Exception:
+                        pass
+            if payload is None:
+                err_txt = (proc.stderr or proc.stdout or f"Exit code {proc.returncode}").strip()[:300]
+                payload = {"ok": proc.returncode == 0, "offline": False, "error": err_txt}
+            self.finished_json.emit(payload)
+        except subprocess.TimeoutExpired:
+            self.finished_json.emit({"ok": False, "offline": False, "error": "Indexing timed out after 5 minutes."})
+        except Exception as exc:
+            self.finished_json.emit({"ok": False, "offline": False, "error": str(exc)})
 
 
 def offline_safe_extract_zip(zip_path: Path, dest_dir: Path) -> int:
@@ -150,92 +458,7 @@ def offline_safe_extract_zip(zip_path: Path, dest_dir: Path) -> int:
     return count
 
 
-STYLESHEET = f"""
-QWidget#ExpandedRoot {{
-    background-color: {HEX_BG};
-    border: 1.5px solid {HEX_BORDER};
-    border-radius: 14px;
-    color: {HEX_DARK};
-    font-family: "Roboto Mono", "DejaVu Sans", sans-serif;
-    font-size: 12px;
-}}
-QTabWidget::pane {{
-    border: 1px solid {HEX_BORDER};
-    border-radius: 8px;
-    background: {HEX_BG};
-    padding: 4px;
-}}
-QTabBar::tab {{
-    background: {HEX_BLUSH};
-    color: {HEX_DARK};
-    padding: 7px 12px;
-    margin-right: 3px;
-    border-top-left-radius: 7px;
-    border-top-right-radius: 7px;
-    font-weight: 700;
-    font-size: 11.5px;
-}}
-QTabBar::tab:selected {{
-    background: {HEX_RED};
-    color: #FFFFFF;
-}}
-QPushButton {{
-    background-color: {HEX_BLUSH};
-    color: {HEX_DARK};
-    border: 1px solid {HEX_BORDER};
-    border-radius: 7px;
-    padding: 6px 11px;
-    font-weight: 700;
-    font-size: 11.5px;
-}}
-QPushButton:hover {{
-    background-color: {HEX_ROSE};
-    color: #FFFFFF;
-}}
-QPushButton#StartBtn {{
-    background-color: {HEX_GREEN};
-    color: #FFFFFF;
-    border: none;
-}}
-QPushButton#StartBtn:hover {{
-    background-color: #166534;
-}}
-QPushButton#StopBtn {{
-    background-color: {HEX_RED};
-    color: #FFFFFF;
-    border: none;
-}}
-QPushButton#StopBtn:hover {{
-    background-color: #9F1239;
-}}
-QComboBox, QLineEdit, QTextEdit, QTextBrowser, QListWidget {{
-    background-color: #FFFFFF;
-    border: 1px solid {HEX_BORDER};
-    border-radius: 6px;
-    padding: 5px;
-    color: {HEX_DARK};
-    font-size: 12px;
-}}
-QCheckBox {{
-    font-size: 11.5px;
-    spacing: 6px;
-}}
-QLabel {{
-    font-size: 11.5px;
-}}
-QProgressBar {{
-    border: 1px solid {HEX_BORDER};
-    border-radius: 5px;
-    text-align: center;
-    background: {HEX_BLUSH};
-    height: 18px;
-    font-size: 11px;
-}}
-QProgressBar::chunk {{
-    background-color: {HEX_RED};
-    border-radius: 4px;
-}}
-"""
+STYLESHEET = build_stylesheet(THEME_LIGHT)
 
 
 def load_berry_pixmap(size: int = 56) -> QtGui.QPixmap:
@@ -270,27 +493,66 @@ def load_berry_pixmap(size: int = 56) -> QtGui.QPixmap:
 
 
 class _SpectrumBarWidget(QtWidgets.QWidget):
-    def __init__(self, parent=None):
+    """High-contrast, bouncy 12-band equalizer so the user immediately sees Berry listening."""
+
+    def __init__(self, height: int = 46, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(28)
+        self.setFixedHeight(height)
         self.spectrum = [0.0] * 12
+        self._display = [0.0] * 12
+        self._peaks = [0.0] * 12
+        self._phase = 0.0
 
     def set_spectrum(self, bins: list[float]):
         if len(bins) == 12:
             self.spectrum = list(bins)
+            self._phase += 0.35
+            for i, raw in enumerate(self.spectrum):
+                # Exaggerate movement visually: organic listening floor + boosted voice bounce
+                idle_wave = 0.14 + 0.08 * math.sin(self._phase + i * 0.55)
+                boosted = min(1.0, max(idle_wave, (raw ** 0.65) * 1.35))
+                # Fast attack, smooth decay for punchy animation
+                if boosted >= self._display[i]:
+                    self._display[i] = 0.78 * boosted + 0.22 * self._display[i]
+                else:
+                    self._display[i] = 0.32 * boosted + 0.68 * self._display[i]
+                # Floating peak-hold cap
+                if self._display[i] >= self._peaks[i]:
+                    self._peaks[i] = self._display[i]
+                else:
+                    self._peaks[i] = max(self._display[i], self._peaks[i] - 0.045)
             self.update()
 
     def paintEvent(self, event):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing)
         w, h = self.width(), self.height()
-        gap = 4
-        bar_w = max(6, (w - gap * 11) // 12)
+        gap = 5
+        bar_w = max(8, (w - gap * 11) // 12)
+        total_w = bar_w * 12 + gap * 11
+        x0 = max(0, (w - total_w) // 2)
         p.setPen(QtCore.Qt.NoPen)
-        for i, val in enumerate(self.spectrum):
-            bh = max(3, int(val * (h - 2)))
-            p.setBrush(QtGui.QColor(HEX_RED if i % 2 == 0 else HEX_ROSE))
-            p.drawRoundedRect(i * (bar_w + gap), h - bh, bar_w, bh, 2, 2)
+
+        for i in range(12):
+            bx = x0 + i * (bar_w + gap)
+            # Subtle background track so bar travel is super legible
+            p.setBrush(QtGui.QColor(232, 112, 146, 38))
+            p.drawRoundedRect(bx, 2, bar_w, h - 4, 4, 4)
+
+            val = self._display[i]
+            bh = max(6, int(val * (h - 6)))
+            by = h - 2 - bh
+            grad = QtGui.QLinearGradient(bx, by, bx, h - 2)
+            grad.setColorAt(0.0, QtGui.QColor("#FF3B6B" if i % 2 == 0 else "#FF6B9D"))
+            grad.setColorAt(0.55, QtGui.QColor(HEX_RED))
+            grad.setColorAt(1.0, QtGui.QColor("#8B1134"))
+            p.setBrush(grad)
+            p.drawRoundedRect(bx, by, bar_w, bh, 4, 4)
+
+            # Peak hold tick
+            pk_y = h - 4 - max(6, int(self._peaks[i] * (h - 6)))
+            p.setBrush(QtGui.QColor(HEX_RED))
+            p.drawRoundedRect(bx, max(1, pk_y), bar_w, 3, 1.5, 1.5)
         p.end()
 
 
@@ -339,6 +601,18 @@ class UserBubbleWidget(QtWidgets.QWidget):
         lay.addWidget(self.body)
         lay.addWidget(self.spec)
         outer.addWidget(self.card)
+        self.apply_theme(THEME_LIGHT)
+
+    def apply_theme(self, t: dict):
+        self.card.setStyleSheet(
+            f"QFrame {{ background: {t['user_bubble_bg']}; border: 2px solid {t['accent']}; border-radius: 12px; }}"
+        )
+        self.hdr.setStyleSheet(
+            f"border: none; background: transparent; color: {t['link']}; font-weight: 700; font-size: 10.5px;"
+        )
+        self.body.setStyleSheet(
+            f"border: none; background: transparent; color: {t['text']}; font-size: 12px;"
+        )
 
     def _fit_height(self):
         self.body.setMaximumHeight(175)
@@ -439,6 +713,28 @@ class BerryBubbleWidget(QtWidgets.QWidget):
         self.link_bar.hide()
         lay.addWidget(self.link_bar)
         outer.addWidget(self.card)
+        self._theme = THEME_LIGHT
+        self._close_btn = close_btn
+        self.apply_theme(THEME_LIGHT)
+
+    def apply_theme(self, t: dict):
+        self._theme = t
+        self.card.setStyleSheet(
+            f"QFrame {{ background: {t['berry_bubble_bg']}; border: 2px solid {t['teal']}; border-radius: 12px; }}"
+        )
+        self.hdr.setStyleSheet(
+            f"border: none; background: transparent; color: {t['teal']}; font-weight: 700; font-size: 10.5px;"
+        )
+        self._close_btn.setStyleSheet(
+            f"QPushButton {{ border: none; background: transparent; color: {t['muted']}; font-size: 15px; padding: 0; }}"
+            f"QPushButton:hover {{ color: {t['accent']}; }}"
+        )
+        self.body.setStyleSheet(
+            f"QTextBrowser {{ background: transparent; border: none; color: {t['text']}; font-size: 12px; }}"
+        )
+        self.link_bar.setStyleSheet(
+            f"border: none; background: {t['surface']}; color: {t['text']}; border-radius: 6px; padding: 5px 7px; font-size: 11px;"
+        )
 
     def _fit_height(self):
         doc = self.body.document()
@@ -449,7 +745,7 @@ class BerryBubbleWidget(QtWidgets.QWidget):
 
     def set_text(self, text: str, label: str = "Berry", hold_s: float = 8.0, clear_links: bool = False):
         self.hdr.setText(label)
-        self.body.setHtml(linkify_html((text or "").strip()))
+        self.body.setHtml(linkify_html((text or "").strip(), self._theme["link"]))
         if clear_links:
             self.link_bar.hide()
             self.link_bar.setText("")
@@ -463,10 +759,11 @@ class BerryBubbleWidget(QtWidgets.QWidget):
         if not links:
             return
         parts = []
+        lk_col = self._theme["link"]
         for lk in links[:3]:
             url = html.escape(lk.get("url", ""))
             title = html.escape(lk.get("title", url)[:55])
-            parts.append(f'<a href="{url}" style="color:{HEX_RED}; font-weight:700;">↗ {title}</a>')
+            parts.append(f'<a href="{url}" style="color:{lk_col}; font-weight:700;">↗ {title}</a>')
         self.link_bar.setText(f"<b>{html.escape(heading)}:</b><br>" + "<br>".join(parts))
         self.link_bar.show()
         self.visible_until = max(self.visible_until, time.monotonic() + hold_s)
@@ -508,8 +805,13 @@ class BerryDockWidget(QtWidgets.QWidget):
         self.agent_running = False
         self.level = 0.0
         self.phase = 0.0
+        self._theme = THEME_LIGHT
         self._drag_pos: Optional[QtCore.QPoint] = None
         self._dragged = False
+
+    def apply_theme(self, t: dict):
+        self._theme = t
+        self.update()
 
     def paintEvent(self, event):
         p = QtGui.QPainter(self)
@@ -534,7 +836,7 @@ class BerryDockWidget(QtWidgets.QWidget):
         p.setPen(QtCore.Qt.NoPen)
         p.drawEllipse(QtCore.QPointF(cx, cy), outer_r, outer_r)
 
-        bg_fill = "#FFFFFF" if (self.agent_running and self.power_state != "paused") else "#F3F4F6"
+        bg_fill = self._theme["dock_active"] if (self.agent_running and self.power_state != "paused") else self._theme["dock_inactive"]
         p.setBrush(QtGui.QColor(bg_fill))
         p.setPen(QtGui.QPen(ring_color, 2.8))
         p.drawEllipse(QtCore.QPointF(cx, cy), 32.0, 32.0)
@@ -603,9 +905,10 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         super().__init__(None, QtCore.Qt.Window | QtCore.Qt.WindowStaysOnTopHint)
         self.setObjectName("ExpandedRoot")
         self.setWindowTitle("Berry Good Listener w/ RAG")
-        self.setStyleSheet(STYLESHEET)
         self.ctrl = controller
         self._suppress_settings_emit = False
+        self._theme = THEME_LIGHT
+        self._chat_entries: list[tuple] = []
 
         # Fit comfortably on a 7-inch 1080p screen scaled at 1.40x (~1371x771 logical)
         screen = QtWidgets.QApplication.primaryScreen().availableGeometry()
@@ -628,11 +931,11 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         hdr.addWidget(icon_lbl)
 
         title_box = QtWidgets.QVBoxLayout()
-        title_lbl = QtWidgets.QLabel("Berry Good Listener w/ RAG")
-        title_lbl.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {HEX_RED};")
+        self.title_lbl = QtWidgets.QLabel("Berry Good Listener w/ RAG")
+        self.title_lbl.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {HEX_RED};")
         self.status_lbl = QtWidgets.QLabel("Agent: Stopped (Offline Dashboard Ready)")
         self.status_lbl.setStyleSheet(f"font-size: 11px; color: {HEX_MUTED};")
-        title_box.addWidget(title_lbl)
+        title_box.addWidget(self.title_lbl)
         title_box.addWidget(self.status_lbl)
         hdr.addLayout(title_box, 1)
 
@@ -718,16 +1021,51 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         self.img_preview.setAlignment(QtCore.Qt.AlignCenter)
         self.img_preview.hide()
         lay.addWidget(self.img_preview)
+
+        self.chat_spec = _SpectrumBarWidget(height=34)
+        self.chat_spec.hide()
+        lay.addWidget(self.chat_spec)
+
+        # Typed prompt input bar (sends text directly into Gemini Live)
+        inp_row = QtWidgets.QHBoxLayout()
+        self.chat_input = QtWidgets.QLineEdit()
+        self.chat_input.setPlaceholderText("Type a prompt for Berry and press Enter (when Berry is running)...")
+        self.chat_input.returnPressed.connect(self._send_chat_text)
+        self.btn_chat_send = QtWidgets.QPushButton("Send")
+        self.btn_chat_send.setObjectName("PrimaryBtn")
+        self.btn_chat_send.clicked.connect(self._send_chat_text)
+        inp_row.addWidget(self.chat_input, 1)
+        inp_row.addWidget(self.btn_chat_send)
+        lay.addLayout(inp_row)
         return w
+
+    def _send_chat_text(self):
+        txt = self.chat_input.text().strip()
+        if not txt:
+            return
+        if not self.ctrl.is_agent_connected():
+            self.chat_view.append(
+                f'<p style="color:{HEX_MUTED}; margin:4px 0;"><i>Berry is not running yet. '
+                f'Click <b style="color:{HEX_GREEN};">▶ Start Berry</b> above first to send a live prompt.</i></p>'
+            )
+            return
+        self.chat_input.clear()
+        self.append_chat("user", txt)
+        self.ctrl.user_bubble.set_text(txt, is_interim=False, hold_s=6.0)
+        self.ctrl.send_cmd("send_text", text=txt)
 
     def _build_history_tab(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
         top = QtWidgets.QHBoxLayout()
+        btn_del_hist = QtWidgets.QPushButton("🗑 Delete Selected")
+        btn_del_hist.setObjectName("DangerBtn")
+        btn_del_hist.clicked.connect(self._delete_selected_history)
         btn_ref = QtWidgets.QPushButton("Refresh")
         btn_ref.clicked.connect(self.refresh_history)
-        top.addWidget(QtWidgets.QLabel("Past Conversations (offline read-only)"))
+        top.addWidget(QtWidgets.QLabel("Past Conversations"))
         top.addStretch(1)
+        top.addWidget(btn_del_hist)
         top.addWidget(btn_ref)
         lay.addLayout(top)
 
@@ -756,25 +1094,45 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
     def _build_knowledge_tab(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
+        self._suppress_kb_emit = False
+        self._rag_worker: Optional[OfflineRagWorker] = None
+
         btns = QtWidgets.QHBoxLayout()
         b_files = QtWidgets.QPushButton("+ Add Files...")
         b_files.clicked.connect(self._pick_files)
         b_zip = QtWidgets.QPushButton("+ Import ZIP...")
         b_zip.clicked.connect(self._pick_zip)
+        self.btn_index_now = QtWidgets.QPushButton("⚡ Index Now")
+        self.btn_index_now.setObjectName("PrimaryBtn")
+        self.btn_index_now.setToolTip("Index new/changed documents into Gemini File Search right now (works before starting Berry)")
+        self.btn_index_now.clicked.connect(self._index_now)
         b_ref = QtWidgets.QPushButton("Refresh")
         b_ref.clicked.connect(self.refresh_knowledge)
         btns.addWidget(b_files)
         btns.addWidget(b_zip)
+        btns.addWidget(self.btn_index_now)
         btns.addStretch(1)
         btns.addWidget(b_ref)
         lay.addLayout(btns)
 
         self.rag_prog = QtWidgets.QProgressBar()
-        self.rag_prog.setFormat("Ready (files added offline auto-index on Berry start)")
+        self.rag_prog.setFormat("Ready (click ⚡ Index Now or files auto-index on Start Berry)")
         self.rag_prog.setValue(0)
         lay.addWidget(self.rag_prog)
 
+        row2 = QtWidgets.QHBoxLayout()
+        self.kb_hint = QtWidgets.QLabel("☑ Checked = included in RAG search   ☐ Unchecked = disabled (kept on disk)")
+        self.kb_hint.setStyleSheet(f"color: {HEX_MUTED}; font-size: 10px;")
+        self.btn_del_doc = QtWidgets.QPushButton("🗑 Delete Selected")
+        self.btn_del_doc.setObjectName("DangerBtn")
+        self.btn_del_doc.setToolTip("Permanently remove the selected file from knowledge/ and RAG index")
+        self.btn_del_doc.clicked.connect(self._delete_selected_doc)
+        row2.addWidget(self.kb_hint, 1)
+        row2.addWidget(self.btn_del_doc)
+        lay.addLayout(row2)
+
         self.kb_list = QtWidgets.QListWidget()
+        self.kb_list.itemChanged.connect(self._on_kb_item_changed)
         lay.addWidget(self.kb_list, 1)
         self.refresh_knowledge()
         return w
@@ -795,10 +1153,11 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         )
         form.addRow(self.settings_banner)
 
-        lbl_rt = QtWidgets.QLabel("— Instant (Real-Time, No Interruption) —")
-        lbl_rt.setStyleSheet(f"color: {HEX_TEAL}; font-weight: 700; margin-top: 4px;")
-        form.addRow(lbl_rt)
+        self.lbl_rt = QtWidgets.QLabel("— Instant (Real-Time, No Interruption) —")
+        self.lbl_rt.setStyleSheet(f"color: {HEX_TEAL}; font-weight: 700; margin-top: 4px;")
+        form.addRow(self.lbl_rt)
 
+        self.s_dark = QtWidgets.QCheckBox("🌙 Dark Mode (updates live)")
         self.s_confirm = QtWidgets.QCheckBox("Confirm important actions (repo/push/code/image)")
         self.s_transcribe = QtWidgets.QCheckBox("Live transcription (Gemini Transcribe)")
         self.s_wake = QtWidgets.QCheckBox("Voice 'wake up' spotter while sleeping")
@@ -821,6 +1180,7 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         self.s_effort = QtWidgets.QComboBox()
         self.s_effort.addItems(["LOW", "MEDIUM", "HIGH"])
 
+        form.addRow(self.s_dark)
         form.addRow(self.s_confirm)
         form.addRow(self.s_transcribe)
         form.addRow(self.s_wake)
@@ -841,9 +1201,9 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
             lcd_grid.addWidget(cb, idx // 3, idx % 3)
         form.addRow("LCD Pages (live):", lcd_grid)
 
-        lbl_live = QtWidgets.QLabel("— Live Session Settings (Auto-Reconnects ~1s, Keeps Convo) —")
-        lbl_live.setStyleSheet(f"color: {HEX_RED}; font-weight: 700; margin-top: 6px;")
-        form.addRow(lbl_live)
+        self.lbl_live = QtWidgets.QLabel("— Live Session Settings (Auto-Reconnects ~1s, Keeps Convo) —")
+        self.lbl_live.setStyleSheet(f"color: {HEX_RED}; font-weight: 700; margin-top: 6px;")
+        form.addRow(self.lbl_live)
 
         self.s_live_think = QtWidgets.QCheckBox("3.8 Live Extended Thinking (reconnects Live)")
         self.s_rag = QtWidgets.QCheckBox("RAG with Gemini File Search (reconnects Live)")
@@ -855,19 +1215,120 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         form.addRow(self.s_maps)
         form.addRow(self.s_cu)
 
-        for cb in (self.s_confirm, self.s_transcribe, self.s_live_think, self.s_rag, self.s_maps, self.s_cu, self.s_wake):
+        for cb in (self.s_dark, self.s_confirm, self.s_transcribe, self.s_live_think, self.s_rag, self.s_maps, self.s_cu, self.s_wake):
             cb.stateChanged.connect(self._emit_settings)
         for combo in (self.s_rag_model, self.s_coding_model, self.s_search_model, self.s_image_model, self.s_audio_model, self.s_effort):
             combo.currentTextChanged.connect(self._emit_settings)
 
+        btn_reset = QtWidgets.QPushButton("↺ Reset All Settings to Defaults")
+        btn_reset.setObjectName("DangerBtn")
+        btn_reset.clicked.connect(self._reset_all_settings)
+        form.addRow(btn_reset)
+
         scroll.setWidget(inner)
         return scroll
+
+    def _reset_all_settings(self):
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            "Reset All Settings",
+            "Reset all Berry settings (models, toggles, effort, LCD pages) back to their defaults?",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No,
+        )
+        if reply != QtWidgets.QMessageBox.Yes:
+            return
+        if self.ctrl.is_agent_connected():
+            self.ctrl.send_cmd("reset_settings")
+            self.apply_settings_from_agent(dict(DEFAULT_SETTINGS_DICT))
+            self.settings_banner.setText("Reset all settings to defaults (applied to live Berry session).")
+        else:
+            defaults = reset_settings_disk()
+            self.apply_settings_from_agent(defaults)
+            self.settings_banner.setText("All settings reset to defaults in berry_settings.json.")
+
+    def apply_theme(self, dark: bool):
+        t = THEME_DARK if dark else THEME_LIGHT
+        self._theme = t
+        qss = build_stylesheet(t)
+        self.setStyleSheet(qss)
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(qss)
+        self.title_lbl.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {t['accent']};")
+        self.status_lbl.setStyleSheet(f"font-size: 11px; color: {t['muted']};")
+        self.cost_lbl.setStyleSheet(f"font-size: 11px; color: {t['muted']};")
+        self.health_lbl.setStyleSheet(f"font-size: 11px; color: {t['muted']};")
+        self.kb_hint.setStyleSheet(f"color: {t['muted']}; font-size: 10px;")
+        self.settings_banner.setStyleSheet(
+            f"background: {t['surface']}; color: {t['text']}; border: 1px solid {t['border']}; border-radius: 6px; padding: 6px; font-size: 11px;"
+        )
+        self.lbl_rt.setStyleSheet(f"color: {t['teal']}; font-weight: 700; margin-top: 4px;")
+        self.lbl_live.setStyleSheet(f"color: {t['accent']}; font-weight: 700; margin-top: 6px;")
+        self.citation_box.setStyleSheet(
+            f"background: {t['surface']}; color: {t['text']}; border: 1px solid {t['border']}; border-radius: 6px; padding: 6px; font-size: 11px;"
+        )
+        # Update floating bubbles and docked mascot live
+        self.ctrl.user_bubble.apply_theme(t)
+        self.ctrl.berry_bubble.apply_theme(t)
+        self.ctrl.dock.apply_theme(t)
+        # Re-render existing chat messages and knowledge list colors with new contrast
+        self._rerender_chat()
+        self.refresh_knowledge()
+
+    def _render_chat_entry_html(self, entry: tuple) -> str:
+        t = self._theme
+        kind = entry[0]
+        if kind == "msg":
+            _, who, text = entry
+            color = t["link"] if who == "user" else t["teal"]
+            label = "You" if who == "user" else "Berry"
+            return f'<p style="margin:4px 0; color:{t["text"]};"><b style="color:{color}">{label}:</b> {linkify_html(text, t["link"])}</p>'
+        if kind == "links":
+            _, heading, links = entry
+            items = [
+                f'• <a href="{html.escape(lk.get("url", ""))}" style="color:{t["link"]};">{html.escape(lk.get("title", lk.get("url", "")))}</a>'
+                for lk in links
+            ]
+            return (
+                f'<div style="background:{t["surface"]}; color:{t["text"]}; padding:6px; margin:4px 0; border-radius:6px;">'
+                f'<b>{html.escape(heading)}:</b><br>' + "<br>".join(items) + "</div>"
+            )
+        if kind == "citations":
+            _, citations = entry
+            chat_items = []
+            for c in citations[:5]:
+                src = str(c.get("source", "document"))
+                pg = c.get("page")
+                pg_str = f" (p.{pg})" if pg else ""
+                snip = str(c.get("snippet", ""))[:130]
+                chat_items.append(f"• <b>{html.escape(src)}{html.escape(pg_str)}</b>: {html.escape(snip)}")
+            return (
+                f'<div style="background:{t["surface"]}; color:{t["text"]}; padding:6px; margin:4px 0; border-radius:6px;">'
+                f'<b>📚 RAG Citations:</b><br>' + "<br>".join(chat_items) + "</div>"
+            )
+        return ""
+
+    def _rerender_chat(self):
+        t = self._theme
+        intro = (
+            f'<p style="color:{t["muted"]};"><b>Offline Launcher Ready.</b> You can configure <b>Settings</b>, '
+            f'stage PDFs/ZIPs in <b>Knowledge (RAG)</b>, or read past <b>History</b> offline. '
+            f'Click <b style="color:{t["green"]};">▶ Start Berry</b> above whenever you are ready to talk.</p>'
+        )
+        body = "".join(self._render_chat_entry_html(e) for e in self._chat_entries)
+        self.chat_view.setHtml(intro + body)
+        self.chat_view.verticalScrollBar().setValue(self.chat_view.verticalScrollBar().maximum())
 
     def _emit_settings(self, *_args):
         if self._suppress_settings_emit:
             return
+        dark = self.s_dark.isChecked()
+        if dark != self._theme["dark"]:
+            self.apply_theme(dark)
         lcd_pages = [pid for pid, cb in self.s_lcd_checks.items() if cb.isChecked()] or [3]
         patch = {
+            "dark_mode": dark,
             "redundancy_confirmation": self.s_confirm.isChecked(),
             "live_transcription": self.s_transcribe.isChecked(),
             "live_extended_thinking": self.s_live_think.isChecked(),
@@ -892,6 +1353,8 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
     def apply_settings_from_agent(self, cfg: dict):
         self._suppress_settings_emit = True
         try:
+            dark = bool(cfg.get("dark_mode", False))
+            self.s_dark.setChecked(dark)
             self.s_confirm.setChecked(bool(cfg.get("redundancy_confirmation", True)))
             self.s_transcribe.setChecked(bool(cfg.get("live_transcription", True)))
             self.s_live_think.setChecked(bool(cfg.get("live_extended_thinking", False)))
@@ -913,44 +1376,37 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
             pages = set(cfg.get("lcd_pages", [1, 2, 3]))
             for pid, cb in self.s_lcd_checks.items():
                 cb.setChecked(pid in pages)
+            self.apply_theme(dark)
         finally:
             self._suppress_settings_emit = False
 
     def append_chat(self, who: str, text: str):
-        color = HEX_RED if who == "user" else HEX_TEAL
-        label = "You" if who == "user" else "Berry"
-        self.chat_view.append(f'<p style="margin:4px 0;"><b style="color:{color}">{label}:</b> {linkify_html(text)}</p>')
+        entry = ("msg", who, text)
+        self._chat_entries.append(entry)
+        self.chat_view.append(self._render_chat_entry_html(entry))
 
     def append_links(self, heading: str, links: list[dict]):
         if not links:
             return
-        items = []
-        for lk in links:
-            url = html.escape(lk.get("url", ""))
-            title = html.escape(lk.get("title", url))
-            items.append(f'• <a href="{url}" style="color:{HEX_RED};">{title}</a>')
-        self.chat_view.append(
-            f'<div style="background:{HEX_BLUSH}; padding:6px; margin:4px 0; border-radius:6px;">'
-            f'<b>{html.escape(heading)}:</b><br>' + "<br>".join(items) + "</div>"
-        )
+        entry = ("links", heading, list(links))
+        self._chat_entries.append(entry)
+        self.chat_view.append(self._render_chat_entry_html(entry))
 
     def show_citations(self, citations: list[dict]):
         if not citations:
             return
-        lines, chat_items = [], []
+        lines = []
         for c in citations[:5]:
             src = str(c.get("source", "document"))
             pg = c.get("page")
             pg_str = f" (p.{pg})" if pg else ""
             snip = str(c.get("snippet", ""))[:130]
             lines.append(f"• {src}{pg_str}: {snip}")
-            chat_items.append(f"• <b>{html.escape(src)}{html.escape(pg_str)}</b>: {html.escape(snip)}")
         self.citation_box.setText("RAG Sources:\n" + "\n".join(lines))
         self.citation_box.show()
-        self.chat_view.append(
-            f'<div style="background:{HEX_BLUSH}; padding:6px; margin:4px 0; border-radius:6px;">'
-            f'<b>📚 RAG Citations:</b><br>' + "<br>".join(chat_items) + "</div>"
-        )
+        entry = ("citations", list(citations))
+        self._chat_entries.append(entry)
+        self.chat_view.append(self._render_chat_entry_html(entry))
 
     def show_image(self, path: str):
         p = Path(path)
@@ -992,23 +1448,191 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         if p.exists():
             self.hist_view.setPlainText(p.read_text(encoding="utf-8", errors="ignore"))
 
+    def _delete_selected_history(self):
+        item = self.hist_list.currentItem()
+        if item is None:
+            QtWidgets.QMessageBox.information(self, "Select a Conversation", "Click a conversation in the list first to delete it.")
+            return
+        raw_path = item.data(QtCore.Qt.UserRole)
+        if not raw_path:
+            return
+        conv_root = (BASE_DIR / "conversations").resolve()
+        target = Path(raw_path).resolve()
+        try:
+            target.relative_to(conv_root)
+        except ValueError:
+            QtWidgets.QMessageBox.warning(self, "Blocked", "Invalid conversation file path.")
+            return
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            "Delete Conversation",
+            f"Permanently delete conversation '{item.text()}'?",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No,
+        )
+        if reply != QtWidgets.QMessageBox.Yes:
+            return
+        try:
+            target.unlink(missing_ok=True)
+            self.hist_view.clear()
+            self.refresh_history()
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Delete Failed", str(exc))
+
+    def _format_kb_label(self, rel_path: str, size_kb: float, indexed: bool, enabled: bool) -> str:
+        idx_tag = "indexed" if indexed else "not indexed"
+        en_tag = "" if enabled else "  [DISABLED]"
+        return f"{rel_path}  ({size_kb:.1f} KB — {idx_tag}){en_tag}"
+
     def refresh_knowledge(self):
-        self.kb_list.clear()
-        kb_dir = BASE_DIR / "knowledge"
-        manifest_files = {}
-        mp = kb_dir / ".manifest.json"
-        if mp.exists():
-            try:
-                manifest_files = json.loads(mp.read_text(encoding="utf-8")).get("files", {})
-            except Exception:
-                pass
-        if kb_dir.exists():
-            for p in sorted(kb_dir.iterdir()):
-                if p.name.startswith(".") or not p.is_file():
-                    continue
-                status = "indexed" if p.name in manifest_files else "staged (indexes on start)"
-                size_kb = p.stat().st_size / 1024.0
-                self.kb_list.addItem(f"{p.name}  ({size_kb:.1f} KB — {status})")
+        self._suppress_kb_emit = True
+        try:
+            self.kb_list.clear()
+            kb_dir = BASE_DIR / "knowledge"
+            manifest_files = {}
+            mp = kb_dir / ".manifest.json"
+            if mp.exists():
+                try:
+                    manifest_files = json.loads(mp.read_text(encoding="utf-8")).get("files", {})
+                except Exception:
+                    pass
+            disabled = load_rag_disabled_disk()
+            if kb_dir.exists():
+                for p in sorted(kb_dir.rglob("*")):
+                    if not p.is_file():
+                        continue
+                    rel = str(p.relative_to(kb_dir))
+                    if any(part.startswith(".") for part in Path(rel).parts):
+                        continue
+                    if p.suffix.lower() not in SUPPORTED_KB_EXTS:
+                        continue
+                    indexed = bool(manifest_files.get(rel, {}).get("doc_names"))
+                    enabled = rel not in disabled
+                    size_kb = p.stat().st_size / 1024.0
+                    item = QtWidgets.QListWidgetItem(self._format_kb_label(rel, size_kb, indexed, enabled))
+                    item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+                    item.setCheckState(QtCore.Qt.Checked if enabled else QtCore.Qt.Unchecked)
+                    item.setData(QtCore.Qt.UserRole, {"rel_path": rel, "size_kb": size_kb, "indexed": indexed})
+                    if not enabled:
+                        item.setForeground(QtGui.QColor(self._theme["muted"]))
+                    else:
+                        item.setForeground(QtGui.QColor(self._theme["text"]))
+                    self.kb_list.addItem(item)
+        finally:
+            self._suppress_kb_emit = False
+
+    def _on_kb_item_changed(self, item: QtWidgets.QListWidgetItem):
+        if self._suppress_kb_emit or item is None:
+            return
+        meta = item.data(QtCore.Qt.UserRole) or {}
+        rel = meta.get("rel_path")
+        if not rel:
+            return
+        enabled = item.checkState() == QtCore.Qt.Checked
+        disabled = load_rag_disabled_disk()
+        if enabled:
+            disabled.discard(rel)
+        else:
+            disabled.add(rel)
+        save_rag_disabled_disk(disabled)
+        if self.ctrl.is_agent_connected():
+            self.ctrl.send_cmd("rag_set_enabled", rel_path=rel, enabled=enabled)
+        self._suppress_kb_emit = True
+        try:
+            item.setText(self._format_kb_label(rel, float(meta.get("size_kb", 0.0)), bool(meta.get("indexed")), enabled))
+            item.setForeground(QtGui.QColor(self._theme["text"] if enabled else self._theme["muted"]))
+        finally:
+            self._suppress_kb_emit = False
+        self.rag_prog.setFormat(
+            f"{'Enabled' if enabled else 'Disabled'} {Path(rel).name} for RAG search"
+        )
+
+    def _index_now(self):
+        if self._rag_worker is not None and self._rag_worker.isRunning():
+            return
+        self.btn_index_now.setEnabled(False)
+        self.rag_prog.setRange(0, 0)
+        self.rag_prog.setFormat("Checking internet & indexing documents...")
+        if self.ctrl.is_agent_connected():
+            self.ctrl.send_cmd("rag_sync_now")
+            return
+        self._rag_worker = OfflineRagWorker(["--sync", "--json"], parent=self)
+        self._rag_worker.finished_json.connect(self._on_index_now_done)
+        self._rag_worker.start()
+
+    def _on_index_now_done(self, res: dict):
+        self.btn_index_now.setEnabled(True)
+        self.rag_prog.setRange(0, 100)
+        self.refresh_knowledge()
+        if res.get("offline"):
+            self.rag_prog.setValue(0)
+            self.rag_prog.setFormat("Offline: cannot index without internet")
+            QtWidgets.QMessageBox.warning(
+                self,
+                "No Internet Connection",
+                "Cannot index documents right now because there is no internet connection to Gemini File Search.\n\n"
+                f"Details: {res.get('error', 'Network unreachable')}\n\n"
+                "Your files remain safely staged in knowledge/. Connect to Wi-Fi and click '⚡ Index Now' again.",
+            )
+            return
+        if not res.get("ok"):
+            self.rag_prog.setValue(0)
+            errs = res.get("errors") or ([res.get("error")] if res.get("error") else ["Unknown indexing error"])
+            err_msg = "\n".join(f"• {e}" for e in errs[:6])
+            self.rag_prog.setFormat(f"Indexing error ({res.get('failed', 1)} failed)")
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Document Indexing Incomplete",
+                "Some documents could not be indexed into Gemini File Search:\n\n" + err_msg,
+            )
+            return
+        up = int(res.get("uploaded", 0))
+        sk = int(res.get("skipped", 0))
+        dl = int(res.get("deleted", 0))
+        self.rag_prog.setValue(100)
+        self.rag_prog.setFormat(f"Indexed cleanly ({up} new, {sk} up to date, {dl} removed)")
+
+    def _delete_selected_doc(self):
+        item = self.kb_list.currentItem()
+        if item is None:
+            QtWidgets.QMessageBox.information(self, "Select a Document", "Click a document in the list first to delete it.")
+            return
+        meta = item.data(QtCore.Qt.UserRole) or {}
+        rel = meta.get("rel_path", "")
+        if not rel:
+            return
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            "Delete Document",
+            f"Permanently delete '{rel}' from knowledge/ and remove it from the RAG index?\n\n"
+            "(Tip: If you only want to exclude it temporarily, uncheck its checkbox instead.)",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No,
+        )
+        if reply != QtWidgets.QMessageBox.Yes:
+            return
+        self.btn_del_doc.setEnabled(False)
+        self.rag_prog.setRange(0, 0)
+        self.rag_prog.setFormat(f"Deleting {Path(rel).name}...")
+        if self.ctrl.is_agent_connected():
+            self.ctrl.send_cmd("rag_delete_doc", rel_path=rel)
+            return
+        self._rag_worker = OfflineRagWorker(["--delete", rel, "--json"], parent=self)
+        self._rag_worker.finished_json.connect(self._on_delete_doc_done)
+        self._rag_worker.start()
+
+    def _on_delete_doc_done(self, res: dict):
+        self.btn_del_doc.setEnabled(True)
+        self.rag_prog.setRange(0, 100)
+        self.rag_prog.setValue(0)
+        self.refresh_knowledge()
+        if not res.get("ok"):
+            QtWidgets.QMessageBox.warning(self, "Delete Failed", str(res.get("error", "Could not delete document.")))
+            self.rag_prog.setFormat("Delete failed")
+        else:
+            name = Path(str(res.get("rel_path", "document"))).name
+            rem_note = " (cloud index will clean up next online sync)" if res.get("remote_error") else ""
+            self.rag_prog.setFormat(f"Deleted {name}{rem_note}")
 
     def _pick_files(self):
         files, _ = QtWidgets.QFileDialog.getOpenFileNames(
@@ -1154,6 +1778,7 @@ class BerryOverlayController(QtCore.QObject):
         self.dock.state = "stopped"
         self.dock.power_state = "stopped"
         self.user_bubble.hide()
+        self.panel.chat_spec.hide()
         self.panel.set_agent_running_ui(False)
         self.panel.refresh_history()
         self.panel.refresh_knowledge()
@@ -1255,7 +1880,13 @@ class BerryOverlayController(QtCore.QObject):
                 self.dock.power_state = m.get("power_state", "active")
                 self.dock.level = float(m.get("level", 0.0))
                 spec = m.get("spectrum") or [0.0] * 12
-                self.user_bubble.set_listening(self.dock.state == "listening", spec)
+                is_listening = self.dock.state == "listening"
+                self.user_bubble.set_listening(is_listening, spec)
+                if is_listening:
+                    self.panel.chat_spec.show()
+                    self.panel.chat_spec.set_spectrum(spec)
+                elif self.panel.chat_spec.isVisible():
+                    self.panel.chat_spec.hide()
                 self.panel.set_agent_running_ui(True, self.dock.state, self.dock.power_state)
             elif mtype == "power":
                 ps = m.get("power_state", "active")
@@ -1301,10 +1932,15 @@ class BerryOverlayController(QtCore.QObject):
             elif mtype == "rag_progress":
                 done, total = int(m.get("done", 0)), max(1, int(m.get("total", 1)))
                 pct = int(done * 100 / total)
+                self.panel.rag_prog.setRange(0, 100)
                 self.panel.rag_prog.setValue(pct)
                 self.panel.rag_prog.setFormat(f"Indexing {done}/{total}: {m.get('current', '')}")
                 if done >= total:
                     self.panel.refresh_knowledge()
+            elif mtype == "rag_sync_done":
+                self.panel._on_index_now_done(m)
+            elif mtype == "rag_deleted":
+                self.panel._on_delete_doc_done(m)
             elif mtype == "token_stats":
                 self.panel.cost_lbl.setText(
                     f"Session: {m.get('total_tokens', 0):,} tok | ${m.get('cost_usd', 0.0):.4f}"
