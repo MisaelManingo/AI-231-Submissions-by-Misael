@@ -6,11 +6,13 @@ Usage:
     python run_agent.py [--mock] [--report]
 """
 
+import os
 import sys
 import asyncio
 import logging
 import signal
 import argparse
+import threading
 from pathlib import Path
 
 # Never log raw HTTP query strings (which include ?key=... API keys)
@@ -37,10 +39,30 @@ async def main_async(args):
     agent = FullDuplexVoiceAgent(mock_hardware=args.mock)
 
     loop = asyncio.get_running_loop()
+    sig_count = {"n": 0}
+
+    def _force_exit_watchdog():
+        # Hard safety net: if asyncio/Pipecat ever hangs on disconnect, turn off LCD/LEDs and exit
+        import time
+        time.sleep(4.0)
+        print("\n⚠️ [MAIN]: Graceful shutdown timed out; forcing clean hardware teardown & exit.", flush=True)
+        try:
+            agent.cleanup()
+        finally:
+            os._exit(0)
 
     def handle_signal():
-        print("\n[MAIN]: Caught interrupt signal. Initiating shutdown...")
-        asyncio.create_task(agent.stop())
+        sig_count["n"] += 1
+        if sig_count["n"] == 1:
+            print("\n[MAIN]: Caught interrupt signal. Initiating bounded shutdown...", flush=True)
+            threading.Thread(target=_force_exit_watchdog, daemon=True, name="shutdown-watchdog").start()
+            asyncio.create_task(agent.stop())
+        else:
+            print("\n[MAIN]: Second interrupt received — forcing immediate hardware cleanup & exit.", flush=True)
+            try:
+                agent.cleanup()
+            finally:
+                os._exit(0)
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:

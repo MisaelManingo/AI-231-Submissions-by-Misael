@@ -34,9 +34,26 @@ import zipfile
 from pathlib import Path
 from typing import Optional
 
-# Apply crisp 7-inch 1080p UI scaling BEFORE importing/initializing QtWidgets
+# Apply resolution-aware Qt scaling BEFORE importing/initializing QtWidgets
 os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "0")
-os.environ.setdefault("QT_SCALE_FACTOR", os.getenv("ME4_UI_SCALE", "1.40"))
+if "QT_SCALE_FACTOR" not in os.environ:
+    if os.getenv("ME4_UI_SCALE"):
+        os.environ["QT_SCALE_FACTOR"] = os.environ["ME4_UI_SCALE"]
+    else:
+        _detected_w = 0
+        try:
+            _xr = subprocess.run(
+                ["xrandr", "--current"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            _m = re.search(r"(\d+)x(\d+)\s+\d+\.\d+\*", _xr.stdout or "")
+            if _m:
+                _detected_w = int(_m.group(1))
+        except Exception:
+            pass
+        os.environ["QT_SCALE_FACTOR"] = "1.35" if _detected_w >= 1600 else "1.00"
 if os.environ.get("DISPLAY") and not os.environ.get("QT_QPA_PLATFORM"):
     os.environ["QT_QPA_PLATFORM"] = "xcb"
 
@@ -164,12 +181,12 @@ QTabBar::tab {{
     color: {t['text']};
     border: 1px solid {t['border']};
     border-bottom: none;
-    padding: 7px 12px;
-    margin-right: 3px;
+    padding: 5px 9px;
+    margin-right: 2px;
     border-top-left-radius: 7px;
     border-top-right-radius: 7px;
     font-weight: 700;
-    font-size: 11.5px;
+    font-size: 11px;
 }}
 QTabBar::tab:selected {{
     background: {t['accent']};
@@ -181,9 +198,9 @@ QPushButton {{
     color: {t['btn_text']};
     border: 1px solid {t['border']};
     border-radius: 7px;
-    padding: 6px 11px;
+    padding: 5px 9px;
     font-weight: 700;
-    font-size: 11.5px;
+    font-size: 11px;
 }}
 QPushButton:hover {{
     background-color: {t['btn_hover_bg']};
@@ -321,8 +338,12 @@ DEFAULT_SETTINGS_DICT = {
     "live_transcription": True,
     "wake_word_enabled": True,
     "dark_mode": False,
+    "language_mode": "en_fil",
+    "coding_backend": "agy_cli",
+    "agy_model": "gemini-4-hydrogen",
     "rag_model": "gemini-3.8-flash",
     "coding_model": "gemini-3.8-flash",
+    "coding_max_tokens": 120000,
     "search_model": "gemini-3.8-flash",
     "image_model": "gemini-3.1-flash-lite-image",
     "audio_model": "lyria-3-clip-preview",
@@ -333,6 +354,57 @@ DEFAULT_SETTINGS_DICT = {
     "computer_use": False,
     "lcd_pages": [1, 2, 3],
 }
+
+LANGUAGE_MODE_ITEMS = [
+    ("English + Filipino (Default)", "en_fil"),
+    ("English Only", "en_only"),
+]
+
+CODING_BACKEND_ITEMS = [
+    ("Antigravity CLI (Pro $0 → Fallback)", "agy_cli"),
+    ("Gemini API Direct", "gemini_api"),
+]
+
+AGY_MODEL_ITEMS = [
+    ("Gemini 4 Hydrogen (Fast, Default)", "gemini-4-hydrogen"),
+    ("Gemini 4 Carbon", "gemini-4-carbon"),
+    ("Gemini 4 Neon", "gemini-4-neon"),
+    ("Claude Sonnet 5.5", "claude-sonnet-5-5"),
+    ("Claude Opus 5.5", "claude-opus-5-5"),
+]
+
+APP_VERSION = "v4.1 (ME4)"
+
+
+class NoWheelComboBox(QtWidgets.QComboBox):
+    """
+    Dropdown that ignores mouse-wheel / trackpad scroll events unless explicitly clicked open,
+    forwarding wheel events smoothly to the parent QScrollArea instead of mutating settings.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
+        self.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(10)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+
+    def wheelEvent(self, event: QtGui.QWheelEvent):
+        if self.view() is not None and self.view().isVisible():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
+class NoWheelSlider(QtWidgets.QSlider):
+    """Slider that ignores wheel scroll events so scrolling Settings never mutates values."""
+
+    def __init__(self, orientation=QtCore.Qt.Horizontal, parent=None):
+        super().__init__(orientation, parent)
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
+
+    def wheelEvent(self, event: QtGui.QWheelEvent):
+        event.ignore()
 
 
 def load_settings_disk() -> dict:
@@ -461,7 +533,20 @@ def offline_safe_extract_zip(zip_path: Path, dest_dir: Path) -> int:
 STYLESHEET = build_stylesheet(THEME_LIGHT)
 
 
-def load_berry_pixmap(size: int = 56) -> QtGui.QPixmap:
+def _tint_pixmap_white(pm: QtGui.QPixmap) -> QtGui.QPixmap:
+    """Renders a dark monochrome pixmap as pure crisp white while preserving anti-aliased alpha."""
+    tinted = QtGui.QPixmap(pm.size())
+    tinted.fill(QtCore.Qt.transparent)
+    tp = QtGui.QPainter(tinted)
+    tp.setRenderHint(QtGui.QPainter.Antialiasing)
+    tp.drawPixmap(0, 0, pm)
+    tp.setCompositionMode(QtGui.QPainter.CompositionMode_SourceIn)
+    tp.fillRect(tinted.rect(), QtGui.QColor("#FFFFFF"))
+    tp.end()
+    return tinted
+
+
+def load_berry_pixmap(size: int = 56, dark: bool = False) -> QtGui.QPixmap:
     logo_path = BASE_DIR / "assets" / "logo.svg"
     if logo_path.exists():
         try:
@@ -471,11 +556,14 @@ def load_berry_pixmap(size: int = 56) -> QtGui.QPixmap:
                 raw = base64.b64decode(m.group(1))
                 img = QtGui.QImage.fromData(raw)
                 if not img.isNull():
-                    pm = QtGui.QPixmap.fromImage(img)
-                    return pm.scaled(size, size, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+                    pm = QtGui.QPixmap.fromImage(img).scaled(
+                        size, size, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation
+                    )
+                    return _tint_pixmap_white(pm) if dark else pm
             pm = QtGui.QPixmap(str(logo_path))
             if not pm.isNull():
-                return pm.scaled(size, size, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+                pm = pm.scaled(size, size, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+                return _tint_pixmap_white(pm) if dark else pm
         except Exception:
             pass
     pm = QtGui.QPixmap(size, size)
@@ -571,7 +659,8 @@ class UserBubbleWidget(QtWidgets.QWidget):
         )
         self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WA_ShowWithoutActivating, True)
-        self.setFixedWidth(410)
+        self._bubble_width = 360
+        self._max_bubble_h = 200
         self.visible_until = 0.0
 
         outer = QtWidgets.QVBoxLayout(self)
@@ -602,8 +691,25 @@ class UserBubbleWidget(QtWidgets.QWidget):
         lay.addWidget(self.spec)
         outer.addWidget(self.card)
         self.apply_theme(THEME_LIGHT)
+        self._was_listening = False
+        self._ignored = False
+        self.update_viewport_bounds()
+
+    def update_viewport_bounds(self):
+        scr = QtWidgets.QApplication.primaryScreen()
+        if scr is None:
+            return
+        avail = scr.availableGeometry()
+        self._bubble_width = min(380, max(220, int(avail.width() * 0.45)))
+        self._max_bubble_h = min(210, max(120, int(avail.height() * 0.34)))
+        self.setFixedWidth(self._bubble_width)
 
     def apply_theme(self, t: dict):
+        self._theme = t
+        if getattr(self, "_ignored", False):
+            self._apply_ignored_style()
+            return
+        self.setWindowOpacity(1.0)
         self.card.setStyleSheet(
             f"QFrame {{ background: {t['user_bubble_bg']}; border: 2px solid {t['accent']}; border-radius: 12px; }}"
         )
@@ -614,16 +720,52 @@ class UserBubbleWidget(QtWidgets.QWidget):
             f"border: none; background: transparent; color: {t['text']}; font-size: 12px;"
         )
 
+    def _apply_ignored_style(self):
+        t = getattr(self, "_theme", THEME_LIGHT)
+        self.setWindowOpacity(0.58)
+        self.card.setStyleSheet(
+            f"QFrame {{ background: {t['user_bubble_bg']}; border: 1.5px dashed {t['muted']}; border-radius: 12px; }}"
+        )
+        self.hdr.setStyleSheet(
+            f"border: none; background: transparent; color: {t['muted']}; font-weight: 700; font-style: italic; font-size: 10.5px;"
+        )
+        self.body.setStyleSheet(
+            f"border: none; background: transparent; color: {t['muted']}; font-style: italic; text-decoration: line-through; font-size: 12px;"
+        )
+
     def _fit_height(self):
-        self.body.setMaximumHeight(175)
+        self.update_viewport_bounds()
+        self.body.setMaximumHeight(max(60, self._max_bubble_h - 55))
         self.setMinimumHeight(0)
-        self.setMaximumHeight(230)
+        self.setMaximumHeight(self._max_bubble_h)
         self.adjustSize()
+
+    def clear_for_new_turn(self):
+        """Resets previous turn's text and any ignored styling when the user starts speaking again."""
+        self._ignored = False
+        self.apply_theme(getattr(self, "_theme", THEME_LIGHT))
+        self.hdr.setText("You (listening…)")
+        self.body.setText("Listening…")
+        self._fit_height()
+
+    def mark_ignored(self, hold_s: float = 3.5):
+        """Fades, italicizes, and strikes through the bubble when Berry explicitly ignored the speech."""
+        self._ignored = True
+        self._apply_ignored_style()
+        self.hdr.setText("You (ignored)")
+        self.spec.hide()
+        self.visible_until = time.monotonic() + hold_s
+        self._fit_height()
+        if not self.isVisible():
+            self.show()
 
     def set_text(self, text: str, is_interim: bool = False, hold_s: float = 5.5):
         clean = (text or "").strip()
         if len(clean) > 360:
             clean = "…" + clean[-358:]
+        if self._ignored:
+            self._ignored = False
+            self.apply_theme(getattr(self, "_theme", THEME_LIGHT))
         self.hdr.setText("You (listening…)" if is_interim else "You")
         self.body.setText(clean or "Listening…")
         self.visible_until = time.monotonic() + hold_s
@@ -633,6 +775,9 @@ class UserBubbleWidget(QtWidgets.QWidget):
 
     def set_listening(self, listening: bool, spectrum: list[float]):
         if listening:
+            if not self._was_listening:
+                self.clear_for_new_turn()
+            self._was_listening = True
             self.spec.show()
             self.spec.set_spectrum(spectrum)
             if not self.body.text():
@@ -642,6 +787,7 @@ class UserBubbleWidget(QtWidgets.QWidget):
             if not self.isVisible():
                 self.show()
         else:
+            self._was_listening = False
             if self.spec.isVisible():
                 self.spec.hide()
                 self._fit_height()
@@ -663,7 +809,8 @@ class BerryBubbleWidget(QtWidgets.QWidget):
         )
         self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WA_ShowWithoutActivating, True)
-        self.setFixedWidth(430)
+        self._bubble_width = 380
+        self._max_body_h = 180
         self.visible_until = 0.0
 
         outer = QtWidgets.QVBoxLayout(self)
@@ -716,6 +863,16 @@ class BerryBubbleWidget(QtWidgets.QWidget):
         self._theme = THEME_LIGHT
         self._close_btn = close_btn
         self.apply_theme(THEME_LIGHT)
+        self.update_viewport_bounds()
+
+    def update_viewport_bounds(self):
+        scr = QtWidgets.QApplication.primaryScreen()
+        if scr is None:
+            return
+        avail = scr.availableGeometry()
+        self._bubble_width = min(400, max(230, int(avail.width() * 0.48)))
+        self._max_body_h = min(200, max(90, int(avail.height() * 0.32)))
+        self.setFixedWidth(self._bubble_width)
 
     def apply_theme(self, t: dict):
         self._theme = t
@@ -737,10 +894,11 @@ class BerryBubbleWidget(QtWidgets.QWidget):
         )
 
     def _fit_height(self):
+        self.update_viewport_bounds()
         doc = self.body.document()
-        doc.setTextWidth(392)
+        doc.setTextWidth(max(180, self._bubble_width - 36))
         doc_h = int(doc.size().height()) + 12
-        self.body.setFixedHeight(max(36, min(220, doc_h)))
+        self.body.setFixedHeight(max(36, min(self._max_body_h, doc_h)))
         self.adjustSize()
 
     def set_text(self, text: str, label: str = "Berry", hold_s: float = 8.0, clear_links: bool = False):
@@ -799,7 +957,9 @@ class BerryDockWidget(QtWidgets.QWidget):
         self.setFixedSize(86, 86)
         self.setCursor(QtCore.Qt.PointingHandCursor)
 
-        self.logo = load_berry_pixmap(54)
+        self._logo_light = load_berry_pixmap(54, dark=False)
+        self._logo_dark = load_berry_pixmap(54, dark=True)
+        self.logo = self._logo_light
         self.state = "stopped"
         self.power_state = "stopped"
         self.agent_running = False
@@ -811,6 +971,7 @@ class BerryDockWidget(QtWidgets.QWidget):
 
     def apply_theme(self, t: dict):
         self._theme = t
+        self.logo = self._logo_dark if (t.get("bg") == THEME_DARK["bg"]) else self._logo_light
         self.update()
 
     def paintEvent(self, event):
@@ -909,11 +1070,15 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         self._suppress_settings_emit = False
         self._theme = THEME_LIGHT
         self._chat_entries: list[tuple] = []
+        self._pending_ignore_until: float = 0.0
 
-        # Fit comfortably on a 7-inch 1080p screen scaled at 1.40x (~1371x771 logical)
+        # Compact viewport-responsive startup geometry that always fits inside 7-inch displays
         screen = QtWidgets.QApplication.primaryScreen().availableGeometry()
-        w = min(700, max(540, int(screen.width() * 0.56)))
-        h = min(640, max(500, int(screen.height() * 0.84)))
+        max_w = max(320, screen.width() - 20)
+        max_h = max(280, screen.height() - 36)
+        w = min(620, max_w, max(380, int(screen.width() * 0.76)))
+        h = min(540, max_h, max(320, int(screen.height() * 0.84)))
+        self.setMinimumSize(min(360, max_w), min(300, max_h))
         self.resize(w, h)
         self._build_ui()
         # Load saved settings directly from disk so offline pre-launch editing works immediately
@@ -921,24 +1086,32 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
 
     def _build_ui(self):
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(8)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
 
-        # Header
-        hdr = QtWidgets.QHBoxLayout()
-        icon_lbl = QtWidgets.QLabel()
-        icon_lbl.setPixmap(load_berry_pixmap(34))
-        hdr.addWidget(icon_lbl)
+        # Responsive 2-row Header (prevents horizontal clipping on lower-resolution 7-inch screens)
+        hdr_top = QtWidgets.QHBoxLayout()
+        hdr_top.setSpacing(8)
+        self.header_logo_lbl = QtWidgets.QLabel()
+        self.header_logo_lbl.setPixmap(load_berry_pixmap(28, dark=False))
+        self.header_logo_lbl.setFixedSize(30, 30)
+        hdr_top.addWidget(self.header_logo_lbl)
 
         title_box = QtWidgets.QVBoxLayout()
+        title_box.setSpacing(1)
         self.title_lbl = QtWidgets.QLabel("Berry Good Listener w/ RAG")
-        self.title_lbl.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {HEX_RED};")
-        self.status_lbl = QtWidgets.QLabel("Agent: Stopped (Offline Dashboard Ready)")
-        self.status_lbl.setStyleSheet(f"font-size: 11px; color: {HEX_MUTED};")
+        self.title_lbl.setStyleSheet(f"font-size: 13.5px; font-weight: 700; color: {HEX_RED};")
+        self.title_lbl.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        self.status_lbl = QtWidgets.QLabel("Agent: Stopped (Offline Dashboard)")
+        self.status_lbl.setStyleSheet(f"font-size: 10.5px; color: {HEX_MUTED};")
+        self.status_lbl.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         title_box.addWidget(self.title_lbl)
         title_box.addWidget(self.status_lbl)
-        hdr.addLayout(title_box, 1)
+        hdr_top.addLayout(title_box, 1)
+        root.addLayout(hdr_top)
 
+        hdr_btns = QtWidgets.QHBoxLayout()
+        hdr_btns.setSpacing(6)
         self.btn_start_stop = QtWidgets.QPushButton("▶ Start Berry")
         self.btn_start_stop.setObjectName("StartBtn")
         self.btn_start_stop.clicked.connect(self.ctrl.toggle_agent_process)
@@ -954,27 +1127,31 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         self.btn_quit.setObjectName("StopBtn")
         self.btn_quit.clicked.connect(self.ctrl.quit_all)
 
-        hdr.addWidget(self.btn_start_stop)
-        hdr.addWidget(self.btn_pause)
-        hdr.addWidget(self.btn_hide)
-        hdr.addWidget(self.btn_quit)
-        root.addLayout(hdr)
+        hdr_btns.addWidget(self.btn_start_stop, 2)
+        hdr_btns.addWidget(self.btn_pause, 1)
+        hdr_btns.addWidget(self.btn_hide, 1)
+        hdr_btns.addWidget(self.btn_quit, 1)
+        root.addLayout(hdr_btns)
 
-        # Tabs
+        # Tabs (compact titles + scroll buttons so all 6 tabs fit cleanly on any viewport)
         self.tabs = QtWidgets.QTabWidget()
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(QtCore.Qt.ElideRight)
         self.tabs.addTab(self._build_chat_tab(), "Chat")
-        self.tabs.addTab(self._build_knowledge_tab(), "Knowledge (RAG)")
+        self.tabs.addTab(self._build_knowledge_tab(), "RAG")
         self.tabs.addTab(self._build_settings_tab(), "Settings")
         self.tabs.addTab(self._build_history_tab(), "History")
         self.tabs.addTab(self._build_tasks_tab(), "Tasks")
+        self.tabs.addTab(self._build_about_tab(), "About")
         root.addWidget(self.tabs, 1)
 
         # Footer telemetry bar
         ftr = QtWidgets.QHBoxLayout()
         self.cost_lbl = QtWidgets.QLabel("Session: 0 tok | $0.0000")
-        self.cost_lbl.setStyleSheet(f"font-size: 11px; color: {HEX_MUTED};")
-        self.health_lbl = QtWidgets.QLabel("Standby (Offline Ready)")
-        self.health_lbl.setStyleSheet(f"font-size: 11px; color: {HEX_MUTED};")
+        self.cost_lbl.setStyleSheet(f"font-size: 10.5px; color: {HEX_MUTED};")
+        self.cost_lbl.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        self.health_lbl = QtWidgets.QLabel("Standby (Offline)")
+        self.health_lbl.setStyleSheet(f"font-size: 10.5px; color: {HEX_MUTED};")
         ftr.addWidget(self.cost_lbl, 1)
         ftr.addWidget(self.health_lbl)
         root.addLayout(ftr)
@@ -1098,15 +1275,19 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         self._rag_worker: Optional[OfflineRagWorker] = None
 
         btns = QtWidgets.QHBoxLayout()
-        b_files = QtWidgets.QPushButton("+ Add Files...")
+        btns.setSpacing(5)
+        b_files = QtWidgets.QPushButton("+ Files")
+        b_files.setToolTip("Add documents to knowledge/")
         b_files.clicked.connect(self._pick_files)
-        b_zip = QtWidgets.QPushButton("+ Import ZIP...")
+        b_zip = QtWidgets.QPushButton("+ ZIP")
+        b_zip.setToolTip("Import ZIP archive safely into knowledge/")
         b_zip.clicked.connect(self._pick_zip)
-        self.btn_index_now = QtWidgets.QPushButton("⚡ Index Now")
+        self.btn_index_now = QtWidgets.QPushButton("⚡ Index")
         self.btn_index_now.setObjectName("PrimaryBtn")
         self.btn_index_now.setToolTip("Index new/changed documents into Gemini File Search right now (works before starting Berry)")
         self.btn_index_now.clicked.connect(self._index_now)
-        b_ref = QtWidgets.QPushButton("Refresh")
+        b_ref = QtWidgets.QPushButton("↻")
+        b_ref.setToolTip("Refresh document list")
         b_ref.clicked.connect(self.refresh_knowledge)
         btns.addWidget(b_files)
         btns.addWidget(b_zip)
@@ -1116,14 +1297,15 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         lay.addLayout(btns)
 
         self.rag_prog = QtWidgets.QProgressBar()
-        self.rag_prog.setFormat("Ready (click ⚡ Index Now or files auto-index on Start Berry)")
+        self.rag_prog.setFormat("Ready (click ⚡ Index or auto-index on Start Berry)")
         self.rag_prog.setValue(0)
         lay.addWidget(self.rag_prog)
 
         row2 = QtWidgets.QHBoxLayout()
-        self.kb_hint = QtWidgets.QLabel("☑ Checked = included in RAG search   ☐ Unchecked = disabled (kept on disk)")
+        self.kb_hint = QtWidgets.QLabel("☑ Included in RAG  ☐ Disabled (kept on disk)")
+        self.kb_hint.setWordWrap(True)
         self.kb_hint.setStyleSheet(f"color: {HEX_MUTED}; font-size: 10px;")
-        self.btn_del_doc = QtWidgets.QPushButton("🗑 Delete Selected")
+        self.btn_del_doc = QtWidgets.QPushButton("🗑 Delete")
         self.btn_del_doc.setObjectName("DangerBtn")
         self.btn_del_doc.setToolTip("Permanently remove the selected file from knowledge/ and RAG index")
         self.btn_del_doc.clicked.connect(self._delete_selected_doc)
@@ -1140,9 +1322,13 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
     def _build_settings_tab(self) -> QtWidgets.QWidget:
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         inner = QtWidgets.QWidget()
         form = QtWidgets.QFormLayout(inner)
-        form.setSpacing(8)
+        form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapLongRows)
+        form.setFieldGrowthPolicy(QtWidgets.QFormLayout.ExpandingFieldsGrow)
+        form.setContentsMargins(6, 6, 6, 6)
+        form.setSpacing(7)
 
         self.settings_banner = QtWidgets.QLabel(
             "Settings save immediately to berry_settings.json (works offline before starting Berry)."
@@ -1154,44 +1340,75 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         form.addRow(self.settings_banner)
 
         self.lbl_rt = QtWidgets.QLabel("— Instant (Real-Time, No Interruption) —")
+        self.lbl_rt.setWordWrap(True)
         self.lbl_rt.setStyleSheet(f"color: {HEX_TEAL}; font-weight: 700; margin-top: 4px;")
         form.addRow(self.lbl_rt)
 
         self.s_dark = QtWidgets.QCheckBox("🌙 Dark Mode (updates live)")
-        self.s_confirm = QtWidgets.QCheckBox("Confirm important actions (repo/push/code/image)")
+        self.s_confirm = QtWidgets.QCheckBox("Confirm high-impact actions (repo/push/code/image)")
         self.s_transcribe = QtWidgets.QCheckBox("Live transcription (Gemini Transcribe)")
         self.s_wake = QtWidgets.QCheckBox("Voice 'wake up' spotter while sleeping")
 
-        self.s_rag_model = QtWidgets.QComboBox()
+        self.s_coding_backend = NoWheelComboBox()
+        for label, val in CODING_BACKEND_ITEMS:
+            self.s_coding_backend.addItem(label, val)
+
+        self.s_agy_model = NoWheelComboBox()
+        for label, val in AGY_MODEL_ITEMS:
+            self.s_agy_model.addItem(label, val)
+
+        self.s_rag_model = NoWheelComboBox()
         self.s_rag_model.addItems(["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"])
-        self.s_coding_model = QtWidgets.QComboBox()
+        self.s_coding_model = NoWheelComboBox()
         self.s_coding_model.addItems(["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"])
-        self.s_search_model = QtWidgets.QComboBox()
+        self.s_search_model = NoWheelComboBox()
         self.s_search_model.addItems(["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"])
-        self.s_image_model = QtWidgets.QComboBox()
+        self.s_image_model = NoWheelComboBox()
         self.s_image_model.addItems([
             "gemini-3.1-flash-lite-image",
             "gemini-3.1-flash-image",
             "gemini-2.5-flash-image",
             "gemini-3-pro-image",
         ])
-        self.s_audio_model = QtWidgets.QComboBox()
+        self.s_audio_model = NoWheelComboBox()
         self.s_audio_model.addItems(["lyria-3-clip-preview", "lyria-3-pro-preview", "lyria-3.5"])
-        self.s_effort = QtWidgets.QComboBox()
+        self.s_effort = NoWheelComboBox()
         self.s_effort.addItems(["LOW", "MEDIUM", "HIGH"])
 
         form.addRow(self.s_dark)
         form.addRow(self.s_confirm)
         form.addRow(self.s_transcribe)
         form.addRow(self.s_wake)
+        form.addRow("Coding Backend (live):", self.s_coding_backend)
+        form.addRow("AGY CLI Model (Pro $0):", self.s_agy_model)
         form.addRow("RAG Model (live):", self.s_rag_model)
-        form.addRow("Coding/AGY Model (live):", self.s_coding_model)
-        form.addRow("Web Search Model (live):", self.s_search_model)
-        form.addRow("Image Gen Model (live):", self.s_image_model)
-        form.addRow("Audio Gen Model (live):", self.s_audio_model)
-        form.addRow("Effort / Thinking (live):", self.s_effort)
+        form.addRow("Coding Fallback Model:", self.s_coding_model)
+
+        tok_row = QtWidgets.QHBoxLayout()
+        tok_row.setSpacing(6)
+        self.s_coding_tokens = NoWheelSlider(QtCore.Qt.Horizontal)
+        self.s_coding_tokens.setRange(20, 300)  # in thousands of tokens (20k..300k)
+        self.s_coding_tokens.setSingleStep(10)
+        self.s_coding_tokens.setPageStep(20)
+        self.s_coding_tokens.setValue(120)
+        self.s_coding_tokens_lbl = QtWidgets.QLabel("120k")
+        self.s_coding_tokens_lbl.setMinimumWidth(38)
+        self.s_coding_tokens.valueChanged.connect(
+            lambda v: self.s_coding_tokens_lbl.setText(f"{int(v)}k")
+        )
+        self.s_coding_tokens.sliderReleased.connect(self._emit_settings)
+        self.s_coding_tokens.valueChanged.connect(self._on_coding_tokens_changed)
+        tok_row.addWidget(self.s_coding_tokens, 1)
+        tok_row.addWidget(self.s_coding_tokens_lbl)
+        form.addRow("Coding Token Limit:", tok_row)
+
+        form.addRow("Web Search Model:", self.s_search_model)
+        form.addRow("Image Gen Model:", self.s_image_model)
+        form.addRow("Audio Gen Model:", self.s_audio_model)
+        form.addRow("Effort / Thinking:", self.s_effort)
 
         lcd_grid = QtWidgets.QGridLayout()
+        lcd_grid.setSpacing(4)
         self.s_lcd_checks = {}
         labels = {1: "1:Git", 2: "2:Task", 3: "3:Berry", 4: "4:Pi", 5: "5:RAG", 6: "6:Cost"}
         for idx, (pid, lbl) in enumerate(labels.items()):
@@ -1199,9 +1416,10 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
             cb.stateChanged.connect(self._emit_settings)
             self.s_lcd_checks[pid] = cb
             lcd_grid.addWidget(cb, idx // 3, idx % 3)
-        form.addRow("LCD Pages (live):", lcd_grid)
+        form.addRow("LCD Pages:", lcd_grid)
 
-        self.lbl_live = QtWidgets.QLabel("— Live Session Settings (Auto-Reconnects ~1s, Keeps Convo) —")
+        self.lbl_live = QtWidgets.QLabel("— Live Session Settings (Auto-Reconnects ~1s) —")
+        self.lbl_live.setWordWrap(True)
         self.lbl_live.setStyleSheet(f"color: {HEX_RED}; font-weight: 700; margin-top: 6px;")
         form.addRow(self.lbl_live)
 
@@ -1215,10 +1433,30 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         form.addRow(self.s_maps)
         form.addRow(self.s_cu)
 
+        self.lbl_restart = QtWidgets.QLabel("— Restart-Only Settings (Applies on Next Start Berry) —")
+        self.lbl_restart.setWordWrap(True)
+        self.lbl_restart.setStyleSheet(f"color: {HEX_MUTED}; font-weight: 700; margin-top: 6px;")
+        form.addRow(self.lbl_restart)
+
+        self.s_language_mode = NoWheelComboBox()
+        for label, val in LANGUAGE_MODE_ITEMS:
+            self.s_language_mode.addItem(label, val)
+        form.addRow("Agent Language Mode:", self.s_language_mode)
+
         for cb in (self.s_dark, self.s_confirm, self.s_transcribe, self.s_live_think, self.s_rag, self.s_maps, self.s_cu, self.s_wake):
             cb.stateChanged.connect(self._emit_settings)
-        for combo in (self.s_rag_model, self.s_coding_model, self.s_search_model, self.s_image_model, self.s_audio_model, self.s_effort):
-            combo.currentTextChanged.connect(self._emit_settings)
+        for combo in (
+            self.s_coding_backend,
+            self.s_agy_model,
+            self.s_rag_model,
+            self.s_coding_model,
+            self.s_search_model,
+            self.s_image_model,
+            self.s_audio_model,
+            self.s_effort,
+            self.s_language_mode,
+        ):
+            combo.currentIndexChanged.connect(self._emit_settings)
 
         btn_reset = QtWidgets.QPushButton("↺ Reset All Settings to Defaults")
         btn_reset.setObjectName("DangerBtn")
@@ -1227,6 +1465,123 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
 
         scroll.setWidget(inner)
         return scroll
+
+    def _build_about_tab(self) -> QtWidgets.QWidget:
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        inner = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(inner)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(8)
+
+        # Header Card
+        self.about_hdr_card = QtWidgets.QFrame()
+        hdr_lay = QtWidgets.QHBoxLayout(self.about_hdr_card)
+        hdr_lay.setContentsMargins(10, 8, 10, 8)
+        hdr_lay.setSpacing(10)
+        self.about_logo_lbl = QtWidgets.QLabel()
+        self.about_logo_lbl.setPixmap(load_berry_pixmap(42, dark=False))
+        self.about_logo_lbl.setFixedSize(44, 44)
+        hdr_lay.addWidget(self.about_logo_lbl)
+        tbox = QtWidgets.QVBoxLayout()
+        tbox.setSpacing(2)
+        self.about_name_lbl = QtWidgets.QLabel(f"Berry Good Listener w/ RAG — {APP_VERSION}")
+        self.about_sub_lbl = QtWidgets.QLabel(
+            "Full-Duplex Raspberry Pi 5 Voice, Multimodal RAG & Dev Assistant"
+        )
+        self.about_sub_lbl.setWordWrap(True)
+        tbox.addWidget(self.about_name_lbl)
+        tbox.addWidget(self.about_sub_lbl)
+        hdr_lay.addLayout(tbox, 1)
+        lay.addWidget(self.about_hdr_card)
+
+        # Powered by Google Card
+        self.about_google_card = QtWidgets.QFrame()
+        g_lay = QtWidgets.QVBoxLayout(self.about_google_card)
+        g_lay.setContentsMargins(10, 8, 10, 8)
+        g_lay.setSpacing(4)
+        self.about_google_title = QtWidgets.QLabel("✨ Powered by Google")
+        self.about_google_body = QtWidgets.QLabel(
+            "Built on Google AI & Cloud APIs: Gemini 3.8 Live (full-duplex voice), "
+            "Gemini 3.8 Flash / 3.5 Flash Lite / 4 Hydrogen, Gemini File Search & "
+            "gemini-embedding-2 (multimodal RAG), Antigravity CLI (agy), Gemini 3.5 "
+            "Transcribe Live, Nano Banana 2 Lite, Lyria 3, Google Cloud Geolocation & "
+            "Weather APIs, and Google Maps Grounding."
+        )
+        self.about_google_body.setWordWrap(True)
+        g_lay.addWidget(self.about_google_title)
+        g_lay.addWidget(self.about_google_body)
+        lay.addWidget(self.about_google_card)
+
+        # Active Model Stack Card (dynamically refreshed from Settings)
+        self.about_stack_card = QtWidgets.QFrame()
+        s_lay = QtWidgets.QVBoxLayout(self.about_stack_card)
+        s_lay.setContentsMargins(10, 8, 10, 8)
+        s_lay.setSpacing(4)
+        self.about_stack_title = QtWidgets.QLabel("Active Model & Runtime Stack")
+        self.about_stack_lbl = QtWidgets.QLabel("")
+        self.about_stack_lbl.setWordWrap(True)
+        s_lay.addWidget(self.about_stack_title)
+        s_lay.addWidget(self.about_stack_lbl)
+        lay.addWidget(self.about_stack_card)
+
+        # Architecture Overview Card
+        self.about_arch_card = QtWidgets.QFrame()
+        a_lay = QtWidgets.QVBoxLayout(self.about_arch_card)
+        a_lay.setContentsMargins(10, 8, 10, 8)
+        a_lay.setSpacing(4)
+        self.about_arch_title = QtWidgets.QLabel("Architecture Overview")
+        self.about_arch_body = QtWidgets.QLabel(
+            "• Full-duplex audio: G-MARK Micro Go + PipeWire WebRTC AEC3 (38.5 dB ERLE) "
+            "& strict local Silero VAD gating + pre-recorded local WAV filler bank.\n"
+            "• Decoupled UI: Offline-first PyQt5 launcher & Clippy overlay connected to "
+            "the voice runtime over a non-blocking Unix IPC socket.\n"
+            "• Multimodal RAG: SHA-256 manifest, LibreOffice PDF conversion, downscaled "
+            "embedded image indexing, and local read-only pandas table analysis.\n"
+            "• Safe Dev & Hardware: Headless Antigravity CLI (Pro $0 → Flash fallback), "
+            "realpath workspace sandbox, safe gh CLI, 6-page I2C LCD, and allowlisted GPIO."
+        )
+        self.about_arch_body.setWordWrap(True)
+        a_lay.addWidget(self.about_arch_title)
+        a_lay.addWidget(self.about_arch_body)
+        lay.addWidget(self.about_arch_card)
+
+        # Developer & Course Credits Card
+        self.about_credits_card = QtWidgets.QFrame()
+        c_lay = QtWidgets.QVBoxLayout(self.about_credits_card)
+        c_lay.setContentsMargins(10, 8, 10, 8)
+        c_lay.setSpacing(4)
+        self.about_credits_title = QtWidgets.QLabel("Developer & Course Credits")
+        self.about_credits_body = QtWidgets.QLabel(
+            "Developer: Misael Andre D. Maningo\n"
+            "Course: AI 231 — MEng AI, University of the Philippines Diliman\n"
+            "Open-Source Stack: Pipecat, PipeWire WebRTC AEC3, Silero VAD, Vosk, PyQt5, pandas, PyMuPDF."
+        )
+        self.about_credits_body.setWordWrap(True)
+        c_lay.addWidget(self.about_credits_title)
+        c_lay.addWidget(self.about_credits_body)
+        lay.addWidget(self.about_credits_card)
+        lay.addStretch(1)
+
+        scroll.setWidget(inner)
+        return scroll
+
+    def _refresh_about_stack(self, cfg: dict):
+        if not hasattr(self, "about_stack_lbl"):
+            return
+        live_m = "gemini-3.8-live-extended-thinking" if cfg.get("live_extended_thinking") else "gemini-3.8-live"
+        lang_lbl = "English Only" if cfg.get("language_mode") == "en_only" else "English + Filipino (Default)"
+        cb_lbl = "Antigravity CLI (Pro $0 → Flash)" if cfg.get("coding_backend", "agy_cli") == "agy_cli" else "Gemini API Direct"
+        self.about_stack_lbl.setText(
+            f"• Live Voice: {live_m} (Voice: Kore)\n"
+            f"• Language Mode: {lang_lbl} (restart-only)\n"
+            f"• RAG: {cfg.get('rag_model', 'gemini-3.8-flash')} + models/gemini-embedding-2\n"
+            f"• Coding: {cb_lbl} | AGY: {cfg.get('agy_model', 'gemini-4-hydrogen')} | Fallback: {cfg.get('coding_model', 'gemini-3.8-flash')} ({int(cfg.get('coding_max_tokens', 120000)) // 1000}k tok)\n"
+            f"• Web Search: {cfg.get('search_model', 'gemini-3.8-flash')} | Effort: {cfg.get('effort_level', 'MEDIUM')}\n"
+            f"• Media Gen: {cfg.get('image_model', 'gemini-3.1-flash-lite-image')} / {cfg.get('audio_model', 'lyria-3-clip-preview')}\n"
+            f"• Audio AEC: PipeWire WebRTC AEC3 + Silero VAD + Local WAV Fillers"
+        )
 
     def _reset_all_settings(self):
         reply = QtWidgets.QMessageBox.question(
@@ -1256,6 +1611,10 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         if app is not None:
             app.setStyleSheet(qss)
         self.title_lbl.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {t['accent']};")
+        if hasattr(self, "header_logo_lbl"):
+            self.header_logo_lbl.setPixmap(load_berry_pixmap(28, dark=dark))
+        if hasattr(self, "about_logo_lbl"):
+            self.about_logo_lbl.setPixmap(load_berry_pixmap(42, dark=dark))
         self.status_lbl.setStyleSheet(f"font-size: 11px; color: {t['muted']};")
         self.cost_lbl.setStyleSheet(f"font-size: 11px; color: {t['muted']};")
         self.health_lbl.setStyleSheet(f"font-size: 11px; color: {t['muted']};")
@@ -1265,9 +1624,25 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         )
         self.lbl_rt.setStyleSheet(f"color: {t['teal']}; font-weight: 700; margin-top: 4px;")
         self.lbl_live.setStyleSheet(f"color: {t['accent']}; font-weight: 700; margin-top: 6px;")
+        if hasattr(self, "lbl_restart"):
+            self.lbl_restart.setStyleSheet(f"color: {t['muted']}; font-weight: 700; margin-top: 6px;")
         self.citation_box.setStyleSheet(
             f"background: {t['surface']}; color: {t['text']}; border: 1px solid {t['border']}; border-radius: 6px; padding: 6px; font-size: 11px;"
         )
+        # Theme About tab cards
+        if hasattr(self, "about_hdr_card"):
+            card_css = f"QFrame {{ background: {t['surface']}; border: 1px solid {t['border']}; border-radius: 9px; }}"
+            google_css = f"QFrame {{ background: {t['surface_alt']}; border: 1.5px solid {t['teal']}; border-radius: 9px; }}"
+            for c in (self.about_hdr_card, self.about_stack_card, self.about_arch_card, self.about_credits_card):
+                c.setStyleSheet(card_css)
+            self.about_google_card.setStyleSheet(google_css)
+            self.about_name_lbl.setStyleSheet(f"border: none; background: transparent; font-size: 13px; font-weight: 700; color: {t['accent']};")
+            self.about_sub_lbl.setStyleSheet(f"border: none; background: transparent; font-size: 10.5px; color: {t['muted']};")
+            self.about_google_title.setStyleSheet(f"border: none; background: transparent; font-size: 12px; font-weight: 700; color: {t['teal']};")
+            for tl in (self.about_stack_title, self.about_arch_title, self.about_credits_title):
+                tl.setStyleSheet(f"border: none; background: transparent; font-size: 11.5px; font-weight: 700; color: {t['accent']};")
+            for bl in (self.about_google_body, self.about_stack_lbl, self.about_arch_body, self.about_credits_body):
+                bl.setStyleSheet(f"border: none; background: transparent; font-size: 11px; color: {t['text']};")
         # Update floating bubbles and docked mascot live
         self.ctrl.user_bubble.apply_theme(t)
         self.ctrl.berry_bubble.apply_theme(t)
@@ -1284,6 +1659,13 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
             color = t["link"] if who == "user" else t["teal"]
             label = "You" if who == "user" else "Berry"
             return f'<p style="margin:4px 0; color:{t["text"]};"><b style="color:{color}">{label}:</b> {linkify_html(text, t["link"])}</p>'
+        if kind == "msg_ignored":
+            _, _who, text = entry
+            return (
+                f'<p style="margin:4px 0; color:{t["muted"]}; font-style:italic;">'
+                f'<b style="color:{t["muted"]};">You (ignored):</b> '
+                f'<s>{html.escape(text)}</s></p>'
+            )
         if kind == "links":
             _, heading, links = entry
             items = [
@@ -1320,6 +1702,10 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         self.chat_view.setHtml(intro + body)
         self.chat_view.verticalScrollBar().setValue(self.chat_view.verticalScrollBar().maximum())
 
+    def _on_coding_tokens_changed(self, _val: int):
+        if not self.s_coding_tokens.isSliderDown():
+            self._emit_settings()
+
     def _emit_settings(self, *_args):
         if self._suppress_settings_emit:
             return
@@ -1336,14 +1722,19 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
             "maps_grounding": self.s_maps.isChecked(),
             "computer_use": self.s_cu.isChecked(),
             "wake_word_enabled": self.s_wake.isChecked(),
+            "language_mode": self.s_language_mode.currentData() or "en_fil",
+            "coding_backend": self.s_coding_backend.currentData() or "agy_cli",
+            "agy_model": self.s_agy_model.currentData() or "gemini-4-hydrogen",
             "rag_model": self.s_rag_model.currentText(),
             "coding_model": self.s_coding_model.currentText(),
+            "coding_max_tokens": int(self.s_coding_tokens.value()) * 1000,
             "search_model": self.s_search_model.currentText(),
             "image_model": self.s_image_model.currentText(),
             "audio_model": self.s_audio_model.currentText(),
             "effort_level": self.s_effort.currentText(),
             "lcd_pages": lcd_pages,
         }
+        self._refresh_about_stack(patch)
         if self.ctrl.is_agent_connected():
             self.ctrl.send_cmd("update_settings", settings=patch)
         else:
@@ -1362,6 +1753,15 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
             self.s_maps.setChecked(bool(cfg.get("maps_grounding", False)))
             self.s_cu.setChecked(bool(cfg.get("computer_use", False)))
             self.s_wake.setChecked(bool(cfg.get("wake_word_enabled", True)))
+            for combo, key, default_val in (
+                (self.s_language_mode, "language_mode", "en_fil"),
+                (self.s_coding_backend, "coding_backend", "agy_cli"),
+                (self.s_agy_model, "agy_model", "gemini-4-hydrogen"),
+            ):
+                val = str(cfg.get(key, default_val))
+                idx = combo.findData(val)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
             for combo, key in (
                 (self.s_rag_model, "rag_model"),
                 (self.s_coding_model, "coding_model"),
@@ -1373,17 +1773,38 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
                 val = cfg.get(key)
                 if val and combo.findText(str(val)) >= 0:
                     combo.setCurrentText(str(val))
+            tok_k = max(20, min(300, int(cfg.get("coding_max_tokens", 120000)) // 1000))
+            self.s_coding_tokens.setValue(tok_k)
+            self.s_coding_tokens_lbl.setText(f"{tok_k}k")
             pages = set(cfg.get("lcd_pages", [1, 2, 3]))
             for pid, cb in self.s_lcd_checks.items():
                 cb.setChecked(pid in pages)
+            self._refresh_about_stack(cfg)
             self.apply_theme(dark)
         finally:
             self._suppress_settings_emit = False
 
     def append_chat(self, who: str, text: str):
-        entry = ("msg", who, text)
+        kind = "msg"
+        if who == "user" and time.monotonic() <= self._pending_ignore_until:
+            kind = "msg_ignored"
+            self._pending_ignore_until = 0.0
+        entry = (kind, who, text)
         self._chat_entries.append(entry)
         self.chat_view.append(self._render_chat_entry_html(entry))
+
+    def mark_last_user_chat_ignored(self):
+        """Marks the most recent user message in the Chat tab as explicitly ignored (italic + strikethrough)."""
+        for idx in range(len(self._chat_entries) - 1, -1, -1):
+            e = self._chat_entries[idx]
+            if e[0] == "msg" and e[1] == "user":
+                self._chat_entries[idx] = ("msg_ignored", "user", e[2])
+                self._rerender_chat()
+                return
+            if e[0] == "msg" and e[1] == "berry":
+                break
+        # If ignore arrived just before the user's final transcription, mark the incoming user entry
+        self._pending_ignore_until = time.monotonic() + 2.5
 
     def append_links(self, heading: str, links: list[dict]):
         if not links:
@@ -1413,7 +1834,9 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         if p.exists():
             pm = QtGui.QPixmap(str(p))
             if not pm.isNull():
-                self.img_preview.setPixmap(pm.scaled(480, 240, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation))
+                max_w = max(200, min(460, self.chat_view.width() - 24))
+                max_h = max(120, min(220, int(self.height() * 0.34)))
+                self.img_preview.setPixmap(pm.scaled(max_w, max_h, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation))
                 self.img_preview.show()
 
     def update_tasks(self, tasks: list[dict]):
@@ -1739,7 +2162,7 @@ class BerryOverlayController(QtCore.QObject):
         self._agent_log_f = open(AGENT_LOG_PATH, "wb")
         py_bin = str(VENV_PYTHON) if VENV_PYTHON.exists() else sys.executable
         self._agent_proc = subprocess.Popen(
-            [py_bin, str(AGENT_SCRIPT)],
+            [py_bin, "-u", str(AGENT_SCRIPT)],
             cwd=str(BASE_DIR),
             stdin=subprocess.DEVNULL,
             stdout=self._agent_log_f,
@@ -1756,12 +2179,25 @@ class BerryOverlayController(QtCore.QObject):
             self.ipc.send_command("shutdown")
         proc, self._agent_proc = self._agent_proc, None
         if proc is not None and proc.poll() is None:
+            # 1. Wait briefly for graceful IPC shutdown (cleanly turns off LCD & LEDs)
             try:
-                proc.send_signal(signal.SIGINT)
-                proc.wait(timeout=3.0)
+                proc.wait(timeout=2.0)
             except Exception:
+                pass
+        if proc is not None and proc.poll() is None:
+            # 2. Escalate to SIGINT -> SIGTERM -> SIGKILL so Berry can never hang on Stop/Quit
+            for sig, wait_s in ((signal.SIGINT, 2.5), (signal.SIGTERM, 1.5)):
+                if proc.poll() is not None:
+                    break
                 try:
-                    proc.terminate()
+                    proc.send_signal(sig)
+                    proc.wait(timeout=wait_s)
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
                 except Exception:
                     pass
         # Ensure any externally-started ME4 run_agent.py is stopped too
@@ -1797,8 +2233,11 @@ class BerryOverlayController(QtCore.QObject):
 
     def _show_panel_centered(self):
         screen = QtWidgets.QApplication.primaryScreen().availableGeometry()
-        px = max(screen.left() + 8, (screen.width() - self.panel.width()) // 2)
-        py = max(screen.top() + 8, (screen.height() - self.panel.height()) // 2)
+        # Clamp panel size to screen bounds in case screen resolution changed
+        if self.panel.width() > screen.width() - 16 or self.panel.height() > screen.height() - 32:
+            self.panel.resize(min(self.panel.width(), screen.width() - 16), min(self.panel.height(), screen.height() - 32))
+        px = max(screen.left() + 8, screen.left() + (screen.width() - self.panel.width()) // 2)
+        py = max(screen.top() + 8, screen.top() + (screen.height() - self.panel.height()) // 2)
         self.panel.move(px, py)
         self.panel.refresh_history()
         self.panel.refresh_knowledge()
@@ -1813,8 +2252,10 @@ class BerryOverlayController(QtCore.QObject):
             self.panel.hide()
         else:
             screen = QtWidgets.QApplication.primaryScreen().availableGeometry()
-            px = max(screen.left() + 8, self.dock.x() - self.panel.width() - 10)
-            py = max(screen.top() + 8, min(screen.bottom() - self.panel.height() - 8, self.dock.y() - 320))
+            if self.panel.width() > screen.width() - 16 or self.panel.height() > screen.height() - 32:
+                self.panel.resize(min(self.panel.width(), screen.width() - 16), min(self.panel.height(), screen.height() - 32))
+            px = max(screen.left() + 8, min(screen.right() - self.panel.width() - 8, self.dock.x() - self.panel.width() - 10))
+            py = max(screen.top() + 8, min(screen.bottom() - self.panel.height() - 8, self.dock.y() - self.panel.height() + self.dock.height()))
             self.panel.move(px, py)
             self.panel.refresh_history()
             self.panel.refresh_knowledge()
@@ -1826,11 +2267,11 @@ class BerryOverlayController(QtCore.QObject):
         screen = QtWidgets.QApplication.primaryScreen().availableGeometry()
         dock_geo = self.dock.geometry()
 
-        bx = max(screen.left() + 8, dock_geo.left() - self.berry_bubble.width() - 10)
+        bx = max(screen.left() + 8, min(screen.right() - self.berry_bubble.width() - 8, dock_geo.left() - self.berry_bubble.width() - 10))
         by = max(screen.top() + 8, min(screen.bottom() - self.berry_bubble.height() - 8, dock_geo.bottom() - self.berry_bubble.height()))
         self.berry_bubble.move(bx, by)
 
-        ux = max(screen.left() + 8, dock_geo.left() - self.user_bubble.width() - 10)
+        ux = max(screen.left() + 8, min(screen.right() - self.user_bubble.width() - 8, dock_geo.left() - self.user_bubble.width() - 10))
         if self.berry_bubble.isVisible():
             uy = max(screen.top() + 8, by - self.user_bubble.height() - 8)
         else:
@@ -1897,10 +2338,16 @@ class BerryOverlayController(QtCore.QObject):
                     self.panel.set_agent_running_ui(False)
             elif mtype == "tr":
                 who, op, txt = m.get("who", ""), m.get("op", ""), m.get("text", "")
-                if who == "user" and op in ("interim", "add") and txt:
-                    self.user_bubble.set_text(txt, is_interim=(op == "interim"), hold_s=6.0)
-                    if op == "add":
-                        self.panel.append_chat("user", txt)
+                if who == "user":
+                    if op == "clear":
+                        self.user_bubble.clear_for_new_turn()
+                    elif op == "ignore":
+                        self.user_bubble.mark_ignored(hold_s=3.5)
+                        self.panel.mark_last_user_chat_ignored()
+                    elif op in ("interim", "add") and txt:
+                        self.user_bubble.set_text(txt, is_interim=(op == "interim"), hold_s=6.0)
+                        if op == "add":
+                            self.panel.append_chat("user", txt)
                 elif who == "ai":
                     if op == "append":
                         if not self._ai_accum:

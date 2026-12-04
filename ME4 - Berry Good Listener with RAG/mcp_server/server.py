@@ -440,7 +440,9 @@ def create_mcp_server(hardware_manager=None):
     @mcp.tool()
     def create_simple_website(title: str, html_body: str, filename: str = "index.html") -> str:
         """
-        Generates a complete HTML website and hosts it on a local HTTP preview server.
+        Generates a quick local HTML preview page hosted on http://localhost:8080/ only.
+        For GitHub Pages sites, repo updates, or multi-section websites inside workspace/,
+        use start_coding_task instead (which delegates to the coding backend).
         title: Title of webpage.
         html_body: Inner HTML body content.
         """
@@ -471,7 +473,7 @@ def create_mcp_server(hardware_manager=None):
     <h1>{title}</h1>
     <div>{html_body}</div>
     <hr style="border-color: #334155; margin-top: 2rem;">
-    <p style="font-size: 0.85rem; color: #94a3b8;">Created by ME3 Voice AI Assistant on Raspberry Pi 5</p>
+    <p style="font-size: 0.85rem; color: #94a3b8;">Created by Berry Good Listener on Raspberry Pi 5</p>
   </div>
 </body>
 </html>

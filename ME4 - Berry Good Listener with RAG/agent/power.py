@@ -254,7 +254,10 @@ class PowerController:
             ).start()
         if self.hw_mgr:
             try:
-                self.hw_mgr.status_led.off()
+                if hasattr(self.hw_mgr, "on_sleeping"):
+                    self.hw_mgr.on_sleeping()
+                else:
+                    self.hw_mgr.status_led.set_sleeping()
             except Exception:
                 pass
         if self.ipc:
@@ -275,7 +278,10 @@ class PowerController:
             self.vad.set_paused(False)
         if self.hw_mgr:
             try:
-                self.hw_mgr.on_idle()
+                if hasattr(self.hw_mgr, "on_wake"):
+                    self.hw_mgr.on_wake()
+                else:
+                    self.hw_mgr.on_idle()
                 # Subtle short chirp confirms voice wake immediately
                 if source.startswith("voice:"):
                     threading.Thread(
@@ -300,6 +306,12 @@ class PowerController:
         self.wake_spotter.stop()
         if self.vad:
             self.vad.set_paused(True)
+        if self.hw_mgr:
+            try:
+                self.hw_mgr._sleeping = False
+                self.hw_mgr.status_led.off()
+            except Exception:
+                pass
         if self.ipc:
             self.ipc.set_power_state(PowerState.STOPPED.value)
         if self.on_stop:

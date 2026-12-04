@@ -22,7 +22,7 @@ def list_gpio_pins(ctx: ToolContext) -> str:
     )
 
 
-@register_tool(group="gpio", slow=True, ack_phrase="Running a safe dry-run on your GPIO script first.")
+@register_tool(group="gpio", slow=True, ack_phrase="Running a safe dry-run on your GPIO script first.", filler_category="gpio")
 def run_gpio_experiment(
     ctx: ToolContext,
     script_code: str,

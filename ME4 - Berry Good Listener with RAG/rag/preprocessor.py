@@ -16,6 +16,7 @@ Section 12 preprocessing rules:
 from __future__ import annotations
 
 import hashlib
+import io
 import shutil
 import subprocess
 import zipfile
@@ -32,7 +33,52 @@ ALL_SUPPORTED_EXTS = SUPPORTED_TEXT_DOCS | OFFICE_CONVERT_DOCS | SUPPORTED_IMAGE
 
 MAX_ZIP_FILES = 200
 MAX_ZIP_UNCOMPRESSED_BYTES = 250 * 1024 * 1024  # 250 MB
-MAX_EXTRACTED_IMAGES_PER_FILE = 12
+MAX_EXTRACTED_IMAGES_PER_FILE = 6
+MAX_IMAGE_EDGE_PX = 1024
+IMAGE_JPEG_QUALITY = 82
+
+
+def downscale_image_bytes(
+    raw_bytes: bytes,
+    orig_ext: str = "png",
+    *,
+    max_dim: int = MAX_IMAGE_EDGE_PX,
+    jpeg_quality: int = IMAGE_JPEG_QUALITY,
+) -> tuple[bytes, str, str]:
+    """
+    Downscales an image so its longest edge is <= `max_dim` px and re-encodes as
+    compact JPEG (when smaller or resized) to slash Gemini image input token burn.
+    Returns (encoded_bytes, ext, mime_type).
+    """
+    ext = (orig_ext or "png").lower().lstrip(".")
+    mime = "image/png" if ext == "png" else "image/jpeg"
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            w, h = im.size
+            resized = max(w, h) > max_dim
+            if resized:
+                im = im.copy()
+                im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            # Re-encode as RGB JPEG (compositing alpha onto white background) for compact upload
+            if im.mode in ("RGBA", "LA", "P"):
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            elif im.mode != "RGB":
+                rgb = im.convert("RGB")
+            else:
+                rgb = im
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+            jpg_bytes = buf.getvalue()
+            if resized or len(jpg_bytes) < len(raw_bytes):
+                return jpg_bytes, "jpg", "image/jpeg"
+    except Exception:
+        pass
+    return raw_bytes, ext, mime
 
 
 @dataclass
@@ -155,14 +201,14 @@ def extract_pdf_images(pdf_path: Path, source_name: str, img_cache_dir: Path) ->
                 seen_xrefs.add(xref)
                 base = doc.extract_image(xref)
                 w, h = base.get("width", 0), base.get("height", 0)
-                if w < 120 or h < 120:
+                if w < 160 or h < 160:
                     continue  # skip tiny icons/bullets
                 ext = base.get("ext", "png").lower()
                 if ext not in ("png", "jpg", "jpeg"):
                     continue
-                out_file = img_cache_dir / f"{pdf_path.stem}_p{page_idx + 1}_img{len(artifacts) + 1}.{ext}"
-                out_file.write_bytes(base["image"])
-                mime = "image/png" if ext == "png" else "image/jpeg"
+                img_bytes, out_ext, mime = downscale_image_bytes(base["image"], ext)
+                out_file = img_cache_dir / f"{pdf_path.stem}_p{page_idx + 1}_img{len(artifacts) + 1}.{out_ext}"
+                out_file.write_bytes(img_bytes)
                 artifacts.append(
                     PreparedArtifact(
                         upload_path=out_file,
@@ -170,7 +216,7 @@ def extract_pdf_images(pdf_path: Path, source_name: str, img_cache_dir: Path) ->
                         mime_type=mime,
                         metadata={
                             "source_file": source_name,
-                            "file_type": ext,
+                            "file_type": out_ext,
                             "page_or_slide": page_idx + 1,
                             "is_extracted_image": "true",
                         },
@@ -204,9 +250,9 @@ def extract_pptx_images(pptx_path: Path, source_name: str, img_cache_dir: Path) 
                         continue
                     if len(img.blob) < 4096:
                         continue
-                    out_file = img_cache_dir / f"{pptx_path.stem}_s{slide_idx}_img{len(artifacts) + 1}.{ext}"
-                    out_file.write_bytes(img.blob)
-                    mime = "image/png" if ext == "png" else "image/jpeg"
+                    img_bytes, out_ext, mime = downscale_image_bytes(img.blob, ext)
+                    out_file = img_cache_dir / f"{pptx_path.stem}_s{slide_idx}_img{len(artifacts) + 1}.{out_ext}"
+                    out_file.write_bytes(img_bytes)
                     artifacts.append(
                         PreparedArtifact(
                             upload_path=out_file,
@@ -214,7 +260,7 @@ def extract_pptx_images(pptx_path: Path, source_name: str, img_cache_dir: Path) 
                             mime_type=mime,
                             metadata={
                                 "source_file": source_name,
-                                "file_type": ext,
+                                "file_type": out_ext,
                                 "page_or_slide": slide_idx,
                                 "is_extracted_image": "true",
                             },
@@ -294,6 +340,23 @@ def preprocess_file(
         )
         if extract_images:
             artifacts.extend(extract_pdf_images(src, source_name, file_cache / "images"))
+    elif ext in SUPPORTED_IMAGES:
+        file_cache.mkdir(parents=True, exist_ok=True)
+        img_bytes, out_ext, mime = downscale_image_bytes(src.read_bytes(), ext.lstrip("."))
+        cached_img = file_cache / f"{src.stem}_scaled.{out_ext}"
+        cached_img.write_bytes(img_bytes)
+        artifacts.append(
+            PreparedArtifact(
+                upload_path=cached_img,
+                display_name=source_name,
+                mime_type=mime,
+                metadata={
+                    "source_file": source_name,
+                    "file_type": out_ext,
+                    "sha256": file_hash[:16],
+                },
+            )
+        )
     else:
         artifacts.append(
             PreparedArtifact(

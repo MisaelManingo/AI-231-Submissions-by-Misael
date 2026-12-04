@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from core.retry import call_with_retry
 from .preprocessor import (
     ALL_SUPPORTED_EXTS,
     PreparedArtifact,
@@ -217,11 +218,16 @@ class RAGIndexer:
             except Exception:
                 pass
 
-        store = client.file_search_stores.create(
-            config={
-                "display_name": self.store_display_name,
-                "embedding_model": EMBEDDING_MODEL,
-            }
+        store = call_with_retry(
+            lambda: client.file_search_stores.create(
+                config={
+                    "display_name": self.store_display_name,
+                    "embedding_model": EMBEDDING_MODEL,
+                }
+            ),
+            max_attempts=3,
+            base_delay=1.2,
+            label="RAG.ensure_store",
         )
         with self._lock:
             self.manifest["store_name"] = store.name
@@ -258,20 +264,30 @@ class RAGIndexer:
             else:
                 custom_meta.append({"key": str(k), "string_value": str(v)})
 
-        op = client.file_search_stores.upload_to_file_search_store(
-            file_search_store_name=store_name,
-            file=str(art.upload_path),
-            config={
-                "display_name": art.display_name,
-                "mime_type": art.mime_type,
-                "custom_metadata": custom_meta,
-            },
+        op = call_with_retry(
+            lambda: client.file_search_stores.upload_to_file_search_store(
+                file_search_store_name=store_name,
+                file=str(art.upload_path),
+                config={
+                    "display_name": art.display_name,
+                    "mime_type": art.mime_type,
+                    "custom_metadata": custom_meta,
+                },
+            ),
+            max_attempts=3,
+            base_delay=1.5,
+            label=f"RAG.upload({art.display_name})",
         )
         # Wait for indexing operation completion (bounded)
         deadline = time.monotonic() + 180.0
         while not getattr(op, "done", True) and time.monotonic() < deadline:
             time.sleep(1.5)
-            op = client.operations.get(op)
+            op = call_with_retry(
+                lambda: client.operations.get(op),
+                max_attempts=3,
+                base_delay=1.0,
+                label="RAG.poll_op",
+            )
         resp = getattr(op, "response", None)
         doc_name = getattr(resp, "document_name", None) or getattr(op, "name", None)
         return str(doc_name) if doc_name else None
@@ -558,11 +574,20 @@ class RAGIndexer:
             cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=effort)
         except Exception:
             pass
+        try:
+            cfg_kwargs["media_resolution"] = types.MediaResolution.MEDIA_RESOLUTION_MEDIUM
+        except Exception:
+            pass
 
-        resp = client.models.generate_content(
-            model=model,
-            contents=prompt,
-            config=types.GenerateContentConfig(**cfg_kwargs),
+        resp = call_with_retry(
+            lambda: client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=types.GenerateContentConfig(**cfg_kwargs),
+            ),
+            max_attempts=3,
+            base_delay=1.2,
+            label=f"RAG.query({model})",
         )
         if self.token_tracker:
             self.token_tracker.record_usage_metadata(model, getattr(resp, "usage_metadata", None))

@@ -65,6 +65,56 @@ def test_power_state_transitions():
     assert stopped_called == [True]
 
 
+def test_sleeping_blinks_rgb_led_and_ignores_idle_overwrite():
+    from hardware.manager import HardwareManager
+
+    hm = HardwareManager(mock=True)
+    vad = _DummyVAD()
+    audio = _DummyAudio()
+    pc = PowerController(
+        vad_processor=vad,
+        audio_system=audio,
+        hw_mgr=hm,
+        wake_word_enabled=False,
+        auto_download_vosk=False,
+    )
+
+    pc.pause("voice:sleep")
+    assert hm.status_led.is_blinking is True
+    assert "SLEEPING" in hm.status_led.current_state
+
+    # Voice-triggered sleep: Live speaks "Zzz..." (on_speaking) then finishes (on_idle)
+    # and in-flight callbacks (on_thinking/on_user_speaking/on_barge_in) must NOT cancel blink!
+    hm.on_speaking()
+    assert hm.status_led.is_blinking is True
+    hm.on_thinking("sleep_assistant")
+    assert hm.status_led.is_blinking is True
+    hm.on_user_speaking(0.2)
+    assert hm.status_led.is_blinking is True
+    hm.on_barge_in()
+    assert hm.status_led.is_blinking is True
+    hm.on_idle()
+    assert hm.status_led.is_blinking is True
+
+    # Even if something externally stops blinking while _sleeping, on_idle restores it
+    hm.status_led.set_green()
+    assert hm.status_led.is_blinking is False
+    hm.on_idle()
+    assert hm.status_led.is_blinking is True
+
+    # Waking stops blink and restores solid idle LED
+    pc.wake("voice:wake up")
+    assert hm.status_led.is_blinking is False
+    assert hm.status_led.current_state == "YELLOW (Listening)"
+
+    # Stopping turns LED completely off
+    pc.pause("ui")
+    assert hm.status_led.is_blinking is True
+    pc.stop("ui")
+    assert hm.status_led.is_blinking is False
+    assert hm.status_led.current_state == "OFF"
+
+
 def test_conversation_logger_scrubs_secrets():
     with tempfile.TemporaryDirectory() as td:
         log = ConversationLogger(Path(td))

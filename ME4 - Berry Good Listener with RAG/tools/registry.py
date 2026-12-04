@@ -88,6 +88,7 @@ class ToolEntry:
     group: str = "core"
     slow: bool = False
     ack_phrase: str = "On it."
+    filler_category: str = "general"
     confirm: bool = False
     confirm_label: str = ""
     source: str = "python"  # "python" | "mcp"
@@ -120,6 +121,7 @@ def register_tool(
     group: str = "core",
     slow: bool = False,
     ack_phrase: str = "On it.",
+    filler_category: str = "general",
     confirm: bool = False,
     confirm_label: str = "",
 ):
@@ -160,6 +162,7 @@ def register_tool(
             group=group,
             slow=slow,
             ack_phrase=ack_phrase,
+            filler_category=filler_category,
             confirm=confirm,
             confirm_label=confirm_label or tname.replace("_", " "),
             source="python",
@@ -188,6 +191,7 @@ class ToolContext:
         coding_backend=None,
         location_svc=None,
         speak_immediate: Optional[Callable[[str], Any]] = None,
+        filler_player=None,
     ):
         self.settings_mgr = settings_mgr
         self.hw_mgr = hw_mgr
@@ -200,6 +204,7 @@ class ToolContext:
         self.coding_backend = coding_backend
         self.location_svc = location_svc
         self.speak_immediate = speak_immediate
+        self.filler_player = filler_player
 
 
 # Default group mapping for reused ME3 MCP tools
@@ -235,7 +240,33 @@ _ME3_MCP_SKIP = {
     "web_search",
     "generate_image",
     "generate_sound",
+    "create_simple_website",
 }
+
+
+MAX_TOOL_RETURN_CHARS = 900
+_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
+
+
+def sanitize_tool_return(text: str, max_chars: int = MAX_TOOL_RETURN_CHARS) -> str:
+    """
+    Tool return hygiene for Gemini Live context economy:
+    - Strips fenced code blocks (code belongs on disk, not in Live conversation history).
+    - Collapses excessive whitespace and bounds total return size to <= max_chars.
+    """
+    clean = _CODE_FENCE_RE.sub("[code saved on disk]", str(text or "")).strip()
+    clean = re.sub(r"[ \t]+\n", "\n", clean)
+    clean = re.sub(r"\n{3,}", "\n\n", clean)
+    if len(clean) <= max_chars:
+        return clean
+    cut = clean[: max_chars - 3]
+    # Prefer cutting on a sentence or space boundary
+    for sep in (". ", "\n", " "):
+        idx = cut.rfind(sep)
+        if idx > int(max_chars * 0.65):
+            cut = cut[: idx + (1 if sep == ". " else 0)]
+            break
+    return cut.rstrip() + "..."
 
 
 class ToolRegistry:
@@ -245,7 +276,9 @@ class ToolRegistry:
         self.ctx = ctx or ToolContext()
         self._entries: dict[str, ToolEntry] = {}
         self._in_flight: set[str] = set()
+        self._in_flight_tools: set[str] = set()
         self._recent_calls: dict[str, tuple[float, str]] = {}
+        self._tool_call_times: dict[str, list[float]] = {}
 
     def register(self, entry: ToolEntry) -> None:
         self._entries[entry.name] = entry
@@ -335,32 +368,47 @@ class ToolRegistry:
                 f"Only call '{entry.name}' again with confirmed=true after they say yes."
             )
 
-        # Slow tool immediate feedback: show ack in GUI speech bubble immediately WITHOUT sending
-        # mid-turn client_content to Gemini Live (sending client_content during an in-flight tool
-        # call triggers a Live API interruption and causes duplicate tool call loops).
-        # Berry speaks the brief ack naturally before emitting the call per the system prompt.
-        if entry.slow and not ext_thinking and self.ctx.ipc is not None:
-            try:
-                self.ctx.ipc.publish_transcript("ai", "append", f"{entry.ack_phrase} ")
-            except Exception:
-                pass
+        # In-flight & runaway-loop circuit breaker (prevents slow tool storms even with varied query wording)
+        call_sig = f"{name}:{sorted((k, str(v)) for k, v in kwargs.items())}"
+        now_m = time.monotonic()
+        if entry.slow:
+            if call_sig in self._in_flight or name in self._in_flight_tools:
+                return f"'{name}' is already running; wait for the current result."
+            prev = self._recent_calls.get(call_sig)
+            if prev is not None and (now_m - prev[0]) < 4.0:
+                return prev[1]
+            # Sliding-window rate limit: max 3 invocations of the same slow tool within 15 s
+            hist = [ts for ts in self._tool_call_times.get(name, []) if (now_m - ts) < 15.0]
+            if len(hist) >= 3:
+                return f"Rate limit reached for '{name}'; summarize the result you already received."
+            hist.append(now_m)
+            self._tool_call_times[name] = hist
+            self._in_flight.add(call_sig)
+            self._in_flight_tools.add(name)
+
+        # Slow tool immediate spoken + GUI filler via pre-recorded local WAV bank (<25 ms, $0.00 API cost)
+        # Never sends mid-turn client_content to Gemini Live (prevents Live interruptions & duplicate loops).
+        if entry.slow:
+            spoken_ack = entry.ack_phrase
+            if self.ctx.filler_player is not None:
+                try:
+                    spoken_ack, _played = self.ctx.filler_player.play(
+                        entry.filler_category,
+                        fallback_text=entry.ack_phrase,
+                    )
+                except Exception:
+                    spoken_ack = entry.ack_phrase
+            if not ext_thinking and self.ctx.ipc is not None and spoken_ack:
+                try:
+                    self.ctx.ipc.publish_transcript("ai", "append", f"{spoken_ack} ")
+                except Exception:
+                    pass
 
         if self.ctx.hw_mgr:
             try:
                 self.ctx.hw_mgr.on_thinking(f"Tool: {name[:12]}")
             except Exception:
                 pass
-
-        # In-flight & rapid-duplicate guard (prevents identical slow calls from looping)
-        call_sig = f"{name}:{sorted((k, str(v)) for k, v in kwargs.items())}"
-        now_m = time.monotonic()
-        if entry.slow:
-            if call_sig in self._in_flight:
-                return f"'{name}' is already running for that query; wait for the result."
-            prev = self._recent_calls.get(call_sig)
-            if prev is not None and (now_m - prev[0]) < 4.0:
-                return prev[1]
-            self._in_flight.add(call_sig)
 
         t0 = time.perf_counter()
         sig = inspect.signature(entry.fn)
@@ -373,13 +421,14 @@ class ToolRegistry:
                 result = await entry.fn(**kwargs)
             else:
                 result = await asyncio.to_thread(entry.fn, **kwargs)
-            out = str(result)
+            out = sanitize_tool_return(str(result))
             if entry.slow:
                 self._recent_calls[call_sig] = (time.monotonic(), out)
         except Exception as exc:
-            out = f"Error executing '{name}': {exc}"
+            out = sanitize_tool_return(f"Error executing '{name}': {exc}")
         finally:
             self._in_flight.discard(call_sig)
+            self._in_flight_tools.discard(name)
             dur_ms = (time.perf_counter() - t0) * 1000.0
             if self.ctx.conv_logger:
                 safe_args = {k: v for k, v in kwargs.items() if k != "ctx"}

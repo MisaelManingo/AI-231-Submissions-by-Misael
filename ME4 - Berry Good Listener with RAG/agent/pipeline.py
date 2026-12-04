@@ -57,6 +57,7 @@ from tools.registry import ToolContext, ToolRegistry
 
 from .audio_transport import GMarkAudioSystem
 from .conversation_log import ConversationLogger
+from .fillers import LocalFillerPlayer
 from .health_check import run_startup_health_check
 from .ipc import AgentIPCServer, DEFAULT_IPC_SOCKET
 from .live_captions import LiveCaptionTap
@@ -83,6 +84,8 @@ class BerryLiveService(GeminiLiveLLMService):
         token_tracker: Optional[TokenCostTracker] = None,
         conv_logger: Optional[ConversationLogger] = None,
         ipc_server: Optional[AgentIPCServer] = None,
+        filler_player: Optional[LocalFillerPlayer] = None,
+        bilingual: bool = True,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -92,20 +95,39 @@ class BerryLiveService(GeminiLiveLLMService):
         self.token_tracker = token_tracker
         self.conv_logger = conv_logger
         self.publisher = ipc_server
+        self.filler_player = filler_player
+        self._bilingual = bool(bilingual)
 
         self._ignore_turn = False
-        self._keepalive_s = float(os.getenv("ME4_KEEPALIVE_S", "45"))
+        # Efficient keepalive: WS protocol ping every 35 s (0 audio tokens) + tiny 20 ms
+        # PCM heartbeat only after long idle (default 150 s, < $0.00005/hr) so Gemini Live
+        # never drops the socket and avoids reconnect latency.
+        self._ws_ping_s = float(os.getenv("ME4_WS_PING_S", "35"))
+        self._keepalive_s = float(os.getenv("ME4_KEEPALIVE_S", "105"))
         self._last_io = time.monotonic()
+        self._last_ws_ping = time.monotonic()
         self._ai_turn_buf: list[str] = []
+        self._last_user_tr_text: str = ""
+        self._last_user_tr_ts: float = 0.0
         self._go_away_reconnecting = False
+        self._reconnect_lock = asyncio.Lock()
+        self._session_gen: int = 0
+        self._active_tool_calls: set[str] = set()
+        self._tool_call_gen: dict[str, int] = {}
         self.live_connected = False
 
         captions_on = bool(settings_mgr.current.live_transcription) if settings_mgr else True
-        self._captions = LiveCaptionTap(GOOGLE_API_KEY, lambda: self.publisher) if (captions_on and GOOGLE_API_KEY) else None
+        cap_langs = [] if self._bilingual else ["en-US"]
+        self._captions = (
+            LiveCaptionTap(GOOGLE_API_KEY, lambda: self.publisher, language_codes=cap_langs)
+            if (captions_on and GOOGLE_API_KEY)
+            else None
+        )
 
     def set_live_transcription(self, enabled: bool) -> None:
         if enabled and self._captions is None and GOOGLE_API_KEY:
-            self._captions = LiveCaptionTap(GOOGLE_API_KEY, lambda: self.publisher)
+            cap_langs = [] if self._bilingual else ["en-US"]
+            self._captions = LiveCaptionTap(GOOGLE_API_KEY, lambda: self.publisher, language_codes=cap_langs)
             try:
                 self._captions.start(self.create_task)
             except Exception:
@@ -117,9 +139,19 @@ class BerryLiveService(GeminiLiveLLMService):
             except Exception:
                 pass
 
+    @property
+    def has_active_tool_calls(self) -> bool:
+        return bool(self._active_tool_calls)
+
     async def inject_spoken_text(self, text: str) -> None:
-        """Asks Berry to speak a short status/announcement aloud when channel is quiet."""
-        if not self._session or not text:
+        """Asks Berry to speak a short status/announcement aloud ONLY when channel & tools are idle."""
+        if (
+            not self._session
+            or not text
+            or self._disconnecting
+            or self._active_tool_calls
+            or self._reconnect_lock.locked()
+        ):
             return
         try:
             await self._session.send_client_content(
@@ -129,6 +161,8 @@ class BerryLiveService(GeminiLiveLLMService):
                 ),
                 turn_complete=True,
             )
+            # Gemini 3.x Live requires a realtime_input nudge alongside client_content
+            await self._session.send_realtime_input(text=" ")
             self._last_io = time.monotonic()
         except Exception as exc:
             print(f"⚠️ [BERRY LIVE]: Could not inject spoken notice ({exc})", flush=True)
@@ -136,34 +170,45 @@ class BerryLiveService(GeminiLiveLLMService):
     async def send_user_text_prompt(self, text: str) -> None:
         """Sends a typed user chat prompt directly into the active Gemini Live session."""
         clean = (text or "").strip()
-        if not self._session or not clean:
+        if not self._session or not clean or self._disconnecting:
             return
         try:
+            if self.filler_player:
+                self.filler_player.observe_user_text(clean)
             if self.conv_logger:
-                self.conv_logger.log_user(clean)
+                self.conv_logger.log_turn("user", clean)
             if self.hw_mgr:
                 self.hw_mgr.on_thinking("Thinking...")
             if self.publisher:
-                self.publisher.publish_state("thinking")
-            # Use realtime_input text when ready (synchronized with audio); fall back to client_content
-            if getattr(self, "_ready_for_realtime_input", False):
-                await self._session.send_realtime_input(text=clean)
-            else:
-                await self._session.send_client_content(
-                    turns=gtypes.Content(role="user", parts=[gtypes.Part(text=clean)]),
-                    turn_complete=True,
-                )
+                self.publisher.set_state("thinking")
+            # With vad=disabled (manual activity detection), Gemini 3.8 Live requires
+            # send_client_content(turn_complete=True) + a realtime_input nudge to trigger inference.
+            await self._session.send_client_content(
+                turns=gtypes.Content(role="user", parts=[gtypes.Part(text=clean)]),
+                turn_complete=True,
+            )
+            await self._session.send_realtime_input(text=" ")
             self._last_io = time.monotonic()
+
+            async def _text_thinking_watchdog():
+                await asyncio.sleep(10.0)
+                if self.hw_mgr and self.audio_system and not self.audio_system.is_playing and not self._active_tool_calls:
+                    self.hw_mgr.on_idle()
+            asyncio.create_task(_text_thinking_watchdog())
         except Exception as exc:
             print(f"⚠️ [BERRY LIVE]: Could not send typed prompt ({exc})", flush=True)
+            if self.hw_mgr:
+                self.hw_mgr.on_idle()
             if self.publisher:
                 self.publisher.publish_event("notice", {"text": f"Could not send text prompt: {exc}"})
 
     async def _connection_task_handler(self, config):
-        # 1. Enable Context Window Compression (sliding window)
+        # 1. Bound Live context growth via tighter Context Window Compression (8k -> 3k default)
+        cwc_trigger = int(os.getenv("ME4_CWC_TRIGGER_TOKENS", "8000"))
+        cwc_target = int(os.getenv("ME4_CWC_TARGET_TOKENS", "3000"))
         config.context_window_compression = gtypes.ContextWindowCompressionConfig(
-            trigger_tokens=24000,
-            sliding_window=gtypes.SlidingWindow(target_tokens=12000),
+            trigger_tokens=cwc_trigger,
+            sliding_window=gtypes.SlidingWindow(target_tokens=cwc_target),
         )
         # 2. Enable transparent Session Resumption
         config.session_resumption = gtypes.SessionResumptionConfig(
@@ -175,44 +220,69 @@ class BerryLiveService(GeminiLiveLLMService):
             effort = self.settings_mgr.current.effort_level if self.settings_mgr else "MEDIUM"
             config.thinking_config = gtypes.ThinkingConfig(thinking_level=effort)
 
-        # 4. SMART input transcription (English + Filipino)
+        # 4. SMART input transcription matching startup Language Mode (English + Filipino vs English Only)
         config.input_audio_transcription = gtypes.AudioTranscriptionConfig(
-            language_codes=["en-US", "fil-PH"] if BILINGUAL else ["en-US"],
+            language_codes=["en-US", "fil-PH"] if self._bilingual else ["en-US"],
             mode=gtypes.AudioTranscriptionConfigMode.SMART,
             custom_vocabulary=["Berry", "Hey Berry", "Berry sleep", "UP Diliman", "GitHub Pages", "GPIO"],
         )
 
+        self._session_gen += 1
+        self._active_tool_calls.clear()
+        self._tool_call_gen.clear()
         self.live_connected = True
-        ka_task = self.create_task(self._keepalive_loop()) if self._keepalive_s > 0 else None
+        ka_task = self.create_task(self._keepalive_loop()) if (self._ws_ping_s > 0 or self._keepalive_s > 0) else None
         if self._captions:
             self._captions.start(self.create_task)
         try:
             await super()._connection_task_handler(config)
         finally:
             self.live_connected = False
+            self._active_tool_calls.clear()
             if self._captions:
                 await self._captions.stop(self.cancel_task)
             if ka_task:
                 await self.cancel_task(ka_task)
 
     async def _keepalive_loop(self):
-        """Sends 100 ms silence while idle or PAUSED so the Live WebSocket never drops."""
-        silence = b"\x00" * 3200
+        """
+        Ultra-low-cost Live connection keepalive:
+        1. Sends zero-token WebSocket protocol PING frames every ~35 s to keep TCP/WS warm.
+        2. Sends a minimal 20 ms (640-byte) PCM heartbeat ONLY after long idle (~150 s,
+           ~15 tokens/hour = <$0.00005/hr) so Gemini Live never drops the session on idle timeout.
+        """
+        tiny_silence = b"\x00" * 640  # 20 ms @ 16 kHz mono int16 (0.64 tokens)
         while True:
             await asyncio.sleep(5)
             try:
                 if (
-                    time.monotonic() - self._last_io < self._keepalive_s
-                    or self._user_is_speaking
+                    self._user_is_speaking
                     or self._disconnecting
                     or not self._session
                     or not self._ready_for_realtime_input
+                    or self._active_tool_calls
                 ):
                     continue
-                await self._session.send_realtime_input(
-                    audio=gtypes.Blob(data=silence, mime_type="audio/pcm;rate=16000")
-                )
-                self._last_io = time.monotonic()
+
+                now = time.monotonic()
+                # Tier 1: Zero-token WebSocket protocol ping
+                if self._ws_ping_s > 0 and (now - self._last_ws_ping) >= self._ws_ping_s:
+                    ws = getattr(self._session, "_ws", None)
+                    if ws is not None and hasattr(ws, "ping"):
+                        try:
+                            pong_waiter = await ws.ping()
+                            if asyncio.isfuture(pong_waiter) or asyncio.iscoroutine(pong_waiter):
+                                await asyncio.wait_for(pong_waiter, timeout=5.0)
+                        except Exception:
+                            pass
+                    self._last_ws_ping = now
+
+                # Tier 2: Minimal app-level heartbeat only on long idle to prevent server idle close
+                if self._keepalive_s > 0 and (now - self._last_io) >= self._keepalive_s:
+                    await self._session.send_realtime_input(
+                        audio=gtypes.Blob(data=tiny_silence, mime_type="audio/pcm;rate=16000")
+                    )
+                    self._last_io = now
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -221,7 +291,7 @@ class BerryLiveService(GeminiLiveLLMService):
     async def _handle_server_message(self, message):
         self._last_io = time.monotonic()
 
-        # Explicit GoAway handler (missing in Pipecat 1.15.0) -> proactive transparent resume
+        # Explicit GoAway handler (missing in Pipecat 1.15.0) -> serialized proactive transparent resume
         go_away = getattr(message, "go_away", None)
         if go_away is not None and not self._go_away_reconnecting:
             self._go_away_reconnecting = True
@@ -229,7 +299,7 @@ class BerryLiveService(GeminiLiveLLMService):
             print(f"🔄 [LIVE GOAWAY]: Server GoAway received (time_left={tl}); reconnecting with session handle...", flush=True)
             asyncio.create_task(self._graceful_resume())
 
-        # Track usage metadata for cost estimator
+        # Track usage metadata for cost estimator (accurately splits text vs audio tokens)
         um = getattr(message, "usage_metadata", None)
         if um is not None and self.token_tracker is not None:
             model_id = str(getattr(self._settings, "model", "gemini-3.8-live"))
@@ -245,26 +315,85 @@ class BerryLiveService(GeminiLiveLLMService):
 
         await super()._handle_server_message(message)
 
-    async def _graceful_resume(self):
+    async def _handle_msg_tool_call(self, message):
+        """Track active tool calls and their session generation to prevent 409 conflicts."""
+        tc = getattr(message, "tool_call", None)
+        if tc and getattr(tc, "function_calls", None):
+            for fc in tc.function_calls:
+                cid = getattr(fc, "id", None)
+                if cid:
+                    self._active_tool_calls.add(cid)
+                    self._tool_call_gen[cid] = self._session_gen
+        await super()._handle_msg_tool_call(message)
+
+    async def _tool_result(
+        self,
+        tool_call_id: str,
+        tool_name: str,
+        tool_result_message: dict,
+        *,
+        is_final: bool = True,
+        spoken: bool = True,
+    ):
+        """Drops orphaned tool results belonging to an expired/reconnected session generation."""
+        expected_gen = self._tool_call_gen.get(tool_call_id)
+        if expected_gen is not None and expected_gen != self._session_gen:
+            print(
+                f"⏭️  [BERRY LIVE]: Dropping stale tool response '{tool_name}' "
+                f"(gen {expected_gen} != active {self._session_gen}) to prevent 409 conflict.",
+                flush=True,
+            )
+            self._active_tool_calls.discard(tool_call_id)
+            self._tool_call_gen.pop(tool_call_id, None)
+            return
         try:
-            await asyncio.sleep(0.5)
-            handle = getattr(self, "_session_resumption_handle", None)
-            await self._disconnect()
-            await self._connect(session_resumption_handle=handle)
-            print("✅ [LIVE RESUMED]: Reconnected transparently after GoAway.", flush=True)
-        except Exception as exc:
-            print(f"⚠️ [LIVE RESUME ERROR]: {exc}", flush=True)
+            await super()._tool_result(
+                tool_call_id,
+                tool_name,
+                tool_result_message,
+                is_final=is_final,
+                spoken=spoken,
+            )
         finally:
-            self._go_away_reconnecting = False
+            if is_final:
+                self._active_tool_calls.discard(tool_call_id)
+                self._tool_call_gen.pop(tool_call_id, None)
+
+    async def _reconnect(self):
+        """Serialized reconnect preventing concurrent session_resumption_handle 409 conflicts."""
+        async with self._reconnect_lock:
+            await super()._reconnect()
+
+    async def _graceful_resume(self):
+        async with self._reconnect_lock:
+            try:
+                # Give any in-flight fast tool up to 1.5 s to finish cleanly before disconnecting
+                deadline = time.monotonic() + 1.5
+                while self._active_tool_calls and time.monotonic() < deadline:
+                    await asyncio.sleep(0.1)
+                await asyncio.sleep(0.3)
+                handle = getattr(self, "_session_resumption_handle", None)
+                await self._disconnect()
+                await self._connect(session_resumption_handle=handle)
+                print("✅ [LIVE RESUMED]: Reconnected transparently.", flush=True)
+            except Exception as exc:
+                print(f"⚠️ [LIVE RESUME ERROR]: {exc}", flush=True)
+            finally:
+                self._go_away_reconnecting = False
 
     async def _send_user_audio(self, frame):
+        # Strict VAD gate (defense-in-depth): NEVER send audio frames when user is not speaking
+        if not self._user_is_speaking:
+            return
         self._last_io = time.monotonic()
         if self._captions and frame.audio:
-            self._captions.feed(frame.audio, frame.sample_rate, self._user_is_speaking)
-        if self.token_tracker and self._user_is_speaking and frame.audio:
-            secs = len(frame.audio) / (2.0 * max(frame.sample_rate, 16000))
-            self.token_tracker.record_audio_seconds(str(getattr(self._settings, "model", "gemini-3.8-live")), in_seconds=secs)
+            self._captions.feed(frame.audio, frame.sample_rate, True)
         await super()._send_user_audio(frame)
+
+    async def _handle_user_stopped_speaking(self, frame):
+        if self._captions:
+            self._captions.feed(b"", 16000, False)
+        await super()._handle_user_stopped_speaking(frame)
 
     async def push_frame(self, frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         if (
@@ -273,21 +402,31 @@ class BerryLiveService(GeminiLiveLLMService):
             and isinstance(frame, (TTSAudioRawFrame, TTSTextFrame, LLMTextFrame))
         ):
             return
-        if isinstance(frame, TTSAudioRawFrame) and self.token_tracker and frame.audio:
-            secs = len(frame.audio) / (2.0 * max(frame.sample_rate, 24000))
-            self.token_tracker.record_audio_seconds(str(getattr(self._settings, "model", "gemini-3.8-live")), out_seconds=secs)
         await super().push_frame(frame, direction)
 
     async def _handle_user_started_speaking(self, frame):
         self._ignore_turn = False
+        if self.publisher:
+            self.publisher.publish_transcript("user", "clear")
         await super()._handle_user_started_speaking(frame)
 
     async def _push_user_transcription(self, text: str, *, result=None):
-        print(f'\n🗣️  [USER]: "{text}"', flush=True)
-        if self.publisher:
-            self.publisher.publish_transcript("user", "add", text)
-        if self.conv_logger:
-            self.conv_logger.log_turn("user", text)
+        clean = (text or "").strip()
+        now = time.monotonic()
+        # Deduplicate duplicate back-to-back input_transcription events from Gemini Live (e.g. "Yes." / " Yes.")
+        if clean and clean.lower() == self._last_user_tr_text and (now - self._last_user_tr_ts) < 1.5:
+            await super()._push_user_transcription(text, result=result)
+            return
+        if clean:
+            self._last_user_tr_text = clean.lower()
+            self._last_user_tr_ts = now
+        print(f'\n🗣️  [USER]: "{clean or text}"', flush=True)
+        if self.filler_player:
+            self.filler_player.observe_user_text(clean or text)
+        if self.publisher and clean:
+            self.publisher.publish_transcript("user", "add", clean)
+        if self.conv_logger and clean:
+            self.conv_logger.log_turn("user", clean)
         await super()._push_user_transcription(text, result=result)
 
     async def _handle_msg_output_transcription(self, message):
@@ -303,6 +442,15 @@ class BerryLiveService(GeminiLiveLLMService):
 
     async def _handle_msg_turn_complete(self, message):
         await super()._handle_msg_turn_complete(message)
+        # Bound local Pipecat LLMContext so reconnect re-seeds stay compact
+        if self._context is not None and hasattr(self._context, "get_messages"):
+            try:
+                msgs = self._context.get_messages()
+                max_hist = int(os.getenv("ME4_MAX_CONTEXT_MSGS", "16"))
+                if isinstance(msgs, list) and len(msgs) > max_hist:
+                    del msgs[:-max_hist]
+            except Exception:
+                pass
         full_ai = "".join(self._ai_turn_buf).strip()
         self._ai_turn_buf.clear()
         if full_ai:
@@ -380,12 +528,24 @@ class FullDuplexVoiceAgent:
             wake_word_enabled=s.wake_word_enabled,
         )
 
-        # Task Manager (buzzer + non-interrupting voice announcements)
+        # Task Manager (buzzer + non-interrupting voice announcements; waits for active tool calls too)
+        self.llm: Optional[BerryLiveService] = None
         self.task_mgr = TaskManager(
             hw_mgr=self.hw_mgr,
             ipc_server=self.ipc,
-            is_busy_speaking=lambda: self.vad_processor.user_speaking or self.audio_system.is_playing,
+            is_busy_speaking=lambda: (
+                self.vad_processor.user_speaking
+                or self.audio_system.is_playing
+                or bool(self.llm and self.llm.has_active_tool_calls)
+            ),
             speak_announcement=self._speak_when_quiet,
+        )
+
+        # Pre-recorded local WAV filler bank (aligned with startup Language Mode)
+        self.filler_player = LocalFillerPlayer(
+            fillers_dir=BASE_DIR / "assets" / "fillers",
+            audio_system=self.audio_system,
+            language_mode=s.language_mode,
         )
 
         # Optional subsystems attached dynamically (RAG Engine, CodingBackend, LCD Dashboard)
@@ -407,15 +567,17 @@ class FullDuplexVoiceAgent:
             coding_backend=self.coding_backend,
             location_svc=self.location_svc,
             speak_immediate=self._speak_immediate,
+            filler_player=self.filler_player,
         )
         self.registry = ToolRegistry(ctx=self.tool_ctx)
         self.registry.autodiscover_package("tools")
         self.mcp = create_mcp_server(self.hw_mgr)
         self.registry.register_mcp_server(self.mcp)
 
-        self.llm: Optional[BerryLiveService] = None
         self.runner: Optional[PipelineRunner] = None
         self.task: Optional[PipelineTask] = None
+        self._cleaned_up = False
+        self._stopping = False
 
         # Subscribe to hot-apply settings updates
         self.settings_mgr.subscribe(self._on_settings_changed)
@@ -485,8 +647,10 @@ class FullDuplexVoiceAgent:
                 pass
         if self.ipc:
             self.ipc.publish_event("settings", {"settings": self.settings_mgr.to_dict()})
-        # Settings that alter Live model ID or declared tool schemas reconnect Live (~1s, keeping session handle)
+        # Settings that alter Live model ID or declared tool schemas reconnect Live (~1s, keeping session handle).
+        # Note: `language_mode` is intentionally restart-only (saved to disk, applied on next Berry start).
         live_keys = changed & {"live_extended_thinking", "rag_enabled", "maps_grounding", "computer_use"}
+        restart_keys = changed & {"language_mode"}
         if live_keys:
             print(f"⚙️  [SETTINGS]: Hot-applied {sorted(changed)} (reconnecting Live session seamlessly).", flush=True)
             if self.ipc:
@@ -496,6 +660,13 @@ class FullDuplexVoiceAgent:
                 )
             if self.llm and self._loop and self._loop.is_running():
                 asyncio.run_coroutine_threadsafe(self._refresh_live_session(), self._loop)
+        elif restart_keys and self.ipc:
+            other = sorted(changed - restart_keys)
+            extra = f" (instant: {', '.join(other)})" if other else ""
+            self.ipc.publish_event(
+                "notice",
+                {"text": f"Saved language mode ({snap.language_mode}) — restart Berry to apply{extra}."},
+            )
         elif changed and self.ipc:
             self.ipc.publish_event(
                 "notice",
@@ -614,9 +785,16 @@ class FullDuplexVoiceAgent:
         await self.audio_system.start(self._loop)
 
         # 4. Build dynamic system instruction (zero tool lists) & enabled tool schemas
+        is_bilingual = (s.language_mode != "en_only")
+        self.filler_player.set_language_mode(s.language_mode)
+        print(
+            f"🌐 [LANGUAGE]: {'English + Filipino (Taglish)' if is_bilingual else 'English Only'} "
+            f"(setting={s.language_mode})",
+            flush=True,
+        )
         sys_inst = build_system_instruction(
             location_label=loc.label,
-            bilingual=BILINGUAL,
+            bilingual=is_bilingual,
             empathy=True,
             attention_gate=ATTENTION_ENABLED,
             redundancy_confirmation=s.redundancy_confirmation,
@@ -644,7 +822,7 @@ class FullDuplexVoiceAgent:
             model=s.live_model_id,
             voice=GEMINI_VOICE_ID,
             modalities=GeminiModalities.AUDIO,
-            language=None if BILINGUAL else GEMINI_LANGUAGE,
+            language=None if is_bilingual else "en-US",
             system_instruction=sys_inst,
             vad=GeminiVADParams(disabled=True),
         )
@@ -660,6 +838,8 @@ class FullDuplexVoiceAgent:
             token_tracker=self.token_tracker,
             conv_logger=self.conv_logger,
             ipc_server=self.ipc,
+            filler_player=self.filler_player,
+            bilingual=is_bilingual,
         )
         self.registry.bind_to_pipecat(self.llm, enabled_groups=enabled_groups, benchmark_logger=self.benchmark)
         if ATTENTION_ENABLED:
@@ -710,7 +890,8 @@ class FullDuplexVoiceAgent:
             pipeline,
             params=PipelineParams(audio_in_sample_rate=AUDIO_MODEL_RATE, audio_out_sample_rate=AUDIO_MODEL_RATE),
         )
-        self.runner = PipelineRunner()
+        # Let run_agent.py own SIGINT/SIGTERM so shutdown is bounded and always turns off LCD/LEDs
+        self.runner = PipelineRunner(handle_sigint=False, handle_sigterm=False)
         self.hw_mgr.on_idle()
 
         # Warn by voice if startup health check was slow
@@ -729,18 +910,68 @@ class FullDuplexVoiceAgent:
             self.cleanup()
 
     async def stop(self):
+        if self._stopping:
+            return
+        self._stopping = True
+
+        # Hard safety watchdog: even if Pipecat's runner stalls on IPC shutdown,
+        # guarantee hardware cleanup (LCD/LED off) and process exit within 4 s.
+        def _ipc_exit_watchdog():
+            time.sleep(4.0)
+            if not self._cleaned_up:
+                print("⚠️ [ME4 AGENT]: Stop watchdog fired; forcing clean hardware teardown & exit.", flush=True)
+                try:
+                    self.cleanup()
+                finally:
+                    os._exit(0)
+
+        import threading
+        threading.Thread(target=_ipc_exit_watchdog, daemon=True, name="agent-stop-watchdog").start()
+
         if self.runner:
-            await self.runner.cancel()
+            try:
+                await asyncio.wait_for(self.runner.cancel(), timeout=2.5)
+            except Exception as exc:
+                print(f"⚠️ [ME4 AGENT]: Runner cancel timed out/errored ({exc}); forcing task stop.", flush=True)
+                if self.task:
+                    try:
+                        await asyncio.wait_for(self.task.cancel(), timeout=1.0)
+                    except Exception:
+                        pass
 
     def cleanup(self):
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
         print("\n[ME4 AGENT]: Shutting down subsystems cleanly...", flush=True)
-        if self.lcd_dashboard:
-            self.lcd_dashboard.stop()
-        if self.rag_engine:
-            self.rag_engine.stop()
-        self.task_mgr.stop()
-        self.power_ctrl.wake_spotter.stop()
-        self.ipc.close()
-        self.audio_system.close()
-        self.hw_mgr.cleanup()
+        try:
+            snap = self.token_tracker.snapshot()
+            by_m = ", ".join(
+                f"{m}: {int(v['tokens']):,} tok (${v['cost_usd']:.4f})"
+                for m, v in sorted(self.token_tracker.by_model.items())
+            )
+            cost_line = (
+                f"Session tokens: {snap['total_tokens']:,} "
+                f"(text_in={snap['input_tokens']:,}, text_out={snap['output_tokens']:,}, "
+                f"audio={snap['audio_tokens']:,}, cached={snap['cached_tokens']:,}) | "
+                f"Est. cost: ${snap['cost_usd']:.4f}" + (f" [{by_m}]" if by_m else "")
+            )
+            print(f"💰 [SESSION COST]: {cost_line}", flush=True)
+            if self.conv_logger and self.conv_logger._initialized:
+                self.conv_logger._append(f"\n---\n_Session Cost Summary: {cost_line}_\n")
+        except Exception:
+            pass
+        for label, fn in (
+            ("lcd_dashboard", lambda: self.lcd_dashboard and self.lcd_dashboard.stop()),
+            ("rag_engine", lambda: self.rag_engine and self.rag_engine.stop()),
+            ("task_mgr", lambda: self.task_mgr.stop()),
+            ("wake_spotter", lambda: self.power_ctrl.wake_spotter.stop()),
+            ("ipc", lambda: self.ipc.close()),
+            ("audio_system", lambda: self.audio_system.close()),
+            ("hw_mgr", lambda: self.hw_mgr.cleanup()),
+        ):
+            try:
+                fn()
+            except Exception as exc:
+                print(f"⚠️ [ME4 AGENT]: Cleanup warning in {label}: {exc}", flush=True)
         print("[ME4 AGENT]: Shutdown complete.", flush=True)

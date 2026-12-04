@@ -107,6 +107,7 @@ def _publish_link(ctx: ToolContext, heading: str, title: str, url: str) -> None:
     group="github",
     slow=True,
     ack_phrase="Creating the GitHub repository now.",
+    filler_category="github",
     confirm=True,
     confirm_label="create a GitHub repository",
 )
@@ -138,6 +139,7 @@ def github_create_repo(ctx: ToolContext, project_dir: str, repo_name: str, priva
     group="github",
     slow=True,
     ack_phrase="Committing and pushing to GitHub now.",
+    filler_category="github",
     confirm=True,
     confirm_label="commit and push to GitHub",
 )
@@ -187,6 +189,7 @@ def github_commit_and_push(ctx: ToolContext, project_dir: str, commit_message: s
     group="github",
     slow=True,
     ack_phrase="Publishing to GitHub Pages now.",
+    filler_category="github",
     confirm=True,
     confirm_label="enable and publish GitHub Pages",
 )
@@ -238,7 +241,7 @@ def github_publish_pages(ctx: ToolContext, project_dir: str, branch: str = "main
     )
 
 
-@register_tool(group="github", slow=True, ack_phrase="Opening the pull request now.")
+@register_tool(group="github", slow=True, ack_phrase="Opening the pull request now.", filler_category="github")
 def github_open_pr(ctx: ToolContext, project_dir: str, title: str, body: str = "") -> str:
     """Opens a pull request for the current branch in workspace/<project_dir> via gh CLI."""
     sb = WorkspaceSandbox(BASE_DIR / "workspace")

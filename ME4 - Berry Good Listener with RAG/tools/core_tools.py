@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
+from core.retry import call_with_retry
 from tools.registry import ToolContext, register_tool
 
 
@@ -88,7 +89,7 @@ def get_location(ctx: ToolContext) -> str:
     return f"Current location: {loc.label} ({loc.lat:.4f}, {loc.lon:.4f}, source={loc.source})."
 
 
-@register_tool(group="web_search", slow=True, ack_phrase="On it, searching the web now.")
+@register_tool(group="web_search", slow=True, ack_phrase="On it, searching the web now.", filler_category="web_search")
 def web_search(ctx: ToolContext, query: str, news: bool = False) -> str:
     """
     Searches the live web or latest news using a separate Gemini call with Google Search grounding.
@@ -120,10 +121,15 @@ def web_search(ctx: ToolContext, query: str, news: bool = False) -> str:
         cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=effort)
     except Exception:
         pass
-    resp = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(**cfg_kwargs),
+    resp = call_with_retry(
+        lambda: client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=types.GenerateContentConfig(**cfg_kwargs),
+        ),
+        max_attempts=3,
+        base_delay=1.0,
+        label=f"web_search({model})",
     )
     if ctx.token_tracker:
         ctx.token_tracker.record_usage_metadata(model, getattr(resp, "usage_metadata", None))
@@ -155,6 +161,7 @@ def web_search(ctx: ToolContext, query: str, news: bool = False) -> str:
     group="image_gen",
     slow=True,
     ack_phrase="Starting image generation now.",
+    filler_category="media_gen",
     confirm=True,
     confirm_label="generate an image",
 )
@@ -177,13 +184,18 @@ def generate_image(ctx: ToolContext, prompt: str) -> str:
     def _run(task):
         task.step = f"Calling {model}"
         client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=60_000))
-        resp = client.models.generate_content(
-            model=model,
-            contents=prompt.strip()[:600],
-            config=types.GenerateContentConfig(
-                response_modalities=["IMAGE"],
-                image_config=types.ImageConfig(aspect_ratio="16:9"),
+        resp = call_with_retry(
+            lambda: client.models.generate_content(
+                model=model,
+                contents=prompt.strip()[:600],
+                config=types.GenerateContentConfig(
+                    response_modalities=["IMAGE"],
+                    image_config=types.ImageConfig(aspect_ratio="16:9"),
+                ),
             ),
+            max_attempts=2,
+            base_delay=1.5,
+            label=f"generate_image({model})",
         )
         part = next((p for p in (resp.candidates[0].content.parts or []) if p.inline_data), None)
         if part is None:
@@ -207,6 +219,7 @@ def generate_image(ctx: ToolContext, prompt: str) -> str:
     group="sound_gen",
     slow=True,
     ack_phrase="Starting audio generation now.",
+    filler_category="media_gen",
     confirm=True,
     confirm_label="generate an audio clip",
 )
@@ -229,10 +242,15 @@ def generate_sound(ctx: ToolContext, prompt: str) -> str:
     def _run(task):
         task.step = f"Calling {model}"
         client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=90_000))
-        resp = client.models.generate_content(
-            model=model,
-            contents=prompt.strip()[:600],
-            config=types.GenerateContentConfig(response_modalities=["AUDIO", "TEXT"]),
+        resp = call_with_retry(
+            lambda: client.models.generate_content(
+                model=model,
+                contents=prompt.strip()[:600],
+                config=types.GenerateContentConfig(response_modalities=["AUDIO", "TEXT"]),
+            ),
+            max_attempts=2,
+            base_delay=1.5,
+            label=f"generate_sound({model})",
         )
         part = next((p for p in (resp.candidates[0].content.parts or []) if p.inline_data), None)
         if part is None:

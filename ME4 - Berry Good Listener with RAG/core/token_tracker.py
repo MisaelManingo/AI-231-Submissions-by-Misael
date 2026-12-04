@@ -88,11 +88,35 @@ class TokenCostTracker:
     def record_usage_metadata(self, model: str, usage_metadata) -> float:
         if usage_metadata is None:
             return 0.0
-        inp = getattr(usage_metadata, "prompt_token_count", 0) or 0
-        out = getattr(usage_metadata, "candidates_token_count", 0) or 0
-        thoughts = getattr(usage_metadata, "thoughts_token_count", 0) or 0
-        cached = getattr(usage_metadata, "cached_content_token_count", 0) or 0
-        return self.record_tokens(model, input_tokens=inp, output_tokens=out + thoughts, cached_tokens=cached)
+        inp_total = int(getattr(usage_metadata, "prompt_token_count", 0) or 0)
+        tool_inp = int(getattr(usage_metadata, "tool_use_prompt_token_count", 0) or 0)
+        out_total = int(getattr(usage_metadata, "candidates_token_count", 0) or 0)
+        if out_total == 0:
+            out_total = int(getattr(usage_metadata, "response_token_count", 0) or 0)
+        thoughts = int(getattr(usage_metadata, "thoughts_token_count", 0) or 0)
+        cached = int(getattr(usage_metadata, "cached_content_token_count", 0) or 0)
+
+        audio_in = 0
+        audio_out = 0
+        for d in getattr(usage_metadata, "prompt_tokens_details", None) or []:
+            mod = str(getattr(d, "modality", "")).upper()
+            if "AUDIO" in mod:
+                audio_in += int(getattr(d, "token_count", 0) or 0)
+        for d in getattr(usage_metadata, "response_tokens_details", None) or []:
+            mod = str(getattr(d, "modality", "")).upper()
+            if "AUDIO" in mod:
+                audio_out += int(getattr(d, "token_count", 0) or 0)
+
+        text_in = max(0, (inp_total + tool_inp) - audio_in)
+        text_out = max(0, (out_total + thoughts) - audio_out)
+        return self.record_tokens(
+            model,
+            input_tokens=text_in,
+            output_tokens=text_out,
+            cached_tokens=cached,
+            audio_input_tokens=audio_in,
+            audio_output_tokens=audio_out,
+        )
 
     def record_audio_seconds(self, model: str, in_seconds: float = 0.0, out_seconds: float = 0.0) -> float:
         # Gemini Live audio tokenization ~ 32 tokens/sec (approx. 1,920 tok/min)

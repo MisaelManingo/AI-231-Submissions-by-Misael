@@ -19,6 +19,8 @@ workspace/*
 media/*.mp3
 media/*.wav
 tests/recordings/*.wav
+assets/fillers/
+assets/fillers/**/*.wav
 
 # Python & caches
 __pycache__/

@@ -12,6 +12,7 @@ Defense-in-depth safety:
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import subprocess
@@ -20,7 +21,41 @@ from pathlib import Path
 from typing import Optional
 
 from coding.sandbox import DangerousCommandError, check_text_for_dangerous_commands
+from core.retry import call_with_retry
 from tools.registry import ToolContext, register_tool
+
+MAX_SCREENSHOT_WIDTH = 1024
+
+
+def downscale_screenshot(
+    png_path: Path,
+    *,
+    max_width: int = MAX_SCREENSHOT_WIDTH,
+    jpeg_quality: int = 80,
+) -> tuple[bytes, str, float, float]:
+    """
+    Downscales a full-resolution Pi screenshot to `<= max_width` px JPEG to minimize
+    `gemini-3.8-flash` image input tokens while returning `(scale_x, scale_y)` so any
+    click coordinates from Computer Use map accurately back to native display pixels.
+    """
+    raw = png_path.read_bytes()
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as im:
+            orig_w, orig_h = im.size
+            if orig_w > max_width:
+                new_w = max_width
+                new_h = max(1, int(round(orig_h * (max_width / float(orig_w)))))
+                im = im.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            else:
+                new_w, new_h = orig_w, orig_h
+            rgb = im.convert("RGB")
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+            return buf.getvalue(), "image/jpeg", orig_w / float(new_w), orig_h / float(new_h)
+    except Exception:
+        return raw, "image/png", 1.0, 1.0
 
 
 def capture_screen_png(out_path: Path) -> Path:
@@ -68,6 +103,7 @@ def execute_desktop_action(action: str, x: Optional[int] = None, y: Optional[int
     group="computer_use",
     slow=True,
     ack_phrase="Looking at the screen now.",
+    filler_category="computer_use",
     confirm=True,
     confirm_label="view and control the Raspberry Pi screen",
 )
@@ -87,18 +123,23 @@ def computer_use_task(ctx: ToolContext, goal: str, inspect_only: bool = False) -
 
     with tempfile.TemporaryDirectory(prefix="berry_cu_") as td:
         shot = capture_screen_png(Path(td) / "screen.png")
-        img_bytes = shot.read_bytes()
+        img_bytes, img_mime, scale_x, scale_y = downscale_screenshot(shot)
 
     client = genai.Client(api_key=api_key)
     if inspect_only:
         s = ctx.settings_mgr.current if ctx.settings_mgr else None
         model = s.coding_model if s else "gemini-3.8-flash"
-        resp = client.models.generate_content(
-            model=model,
-            contents=[
-                types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
-                f"Describe concisely what is on this Raspberry Pi screen to answer: {goal}",
-            ],
+        resp = call_with_retry(
+            lambda: client.models.generate_content(
+                model=model,
+                contents=[
+                    types.Part.from_bytes(data=img_bytes, mime_type=img_mime),
+                    f"Describe concisely what is on this Raspberry Pi screen to answer: {goal}",
+                ],
+            ),
+            max_attempts=3,
+            base_delay=1.0,
+            label=f"computer_use.inspect({model})",
         )
         if ctx.token_tracker:
             ctx.token_tracker.record_usage_metadata(model, getattr(resp, "usage_metadata", None))
@@ -106,15 +147,20 @@ def computer_use_task(ctx: ToolContext, goal: str, inspect_only: bool = False) -
 
     # Single-step safe Computer Use call (bounded to prevent runaway UI clicks)
     cu_model = "gemini-2.5-computer-use-preview-10-2025"
-    resp = client.models.generate_content(
-        model=cu_model,
-        contents=[
-            types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
-            f"Goal on Raspberry Pi desktop: {goal}. Propose the single safest next UI action or answer directly.",
-        ],
-        config=types.GenerateContentConfig(
-            tools=[types.Tool(computer_use=types.ComputerUse(environment="ENVIRONMENT_BROWSER"))],
+    resp = call_with_retry(
+        lambda: client.models.generate_content(
+            model=cu_model,
+            contents=[
+                types.Part.from_bytes(data=img_bytes, mime_type=img_mime),
+                f"Goal on Raspberry Pi desktop: {goal}. Propose the single safest next UI action or answer directly.",
+            ],
+            config=types.GenerateContentConfig(
+                tools=[types.Tool(computer_use=types.ComputerUse(environment="ENVIRONMENT_BROWSER"))],
+            ),
         ),
+        max_attempts=2,
+        base_delay=1.2,
+        label=f"computer_use({cu_model})",
     )
     if ctx.token_tracker:
         ctx.token_tracker.record_usage_metadata(cu_model, getattr(resp, "usage_metadata", None))
@@ -127,7 +173,9 @@ def computer_use_task(ctx: ToolContext, goal: str, inspect_only: bool = False) -
         fname = (fc.name or "").lower()
         try:
             if "click" in fname and "x" in args and "y" in args:
-                actions_log.append(execute_desktop_action("click", x=args["x"], y=args["y"]))
+                nat_x = int(round(float(args["x"]) * scale_x))
+                nat_y = int(round(float(args["y"]) * scale_y))
+                actions_log.append(execute_desktop_action("click", x=nat_x, y=nat_y))
             elif "type" in fname and "text" in args:
                 actions_log.append(execute_desktop_action("type", text=str(args["text"])))
             elif "key" in fname and "keys" in args:

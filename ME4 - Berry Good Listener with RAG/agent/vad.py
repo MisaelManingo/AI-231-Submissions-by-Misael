@@ -42,6 +42,8 @@ BARGE_FLOOR_MULT = float(os.getenv("ME4_BARGE_FLOOR_MULT", "3.0"))
 BARGE_CONFIRM_MS = int(os.getenv("ME4_BARGE_CONFIRM_MS", "128"))  # 4 frames @ 32 ms -> ~140-175 ms total
 BARGE_CALIBRATE_FRAMES = int(os.getenv("ME4_BARGE_CALIBRATE_FRAMES", "5"))  # 160 ms initial residual floor settle
 IDLE_MIN_RMS = float(os.getenv("ME4_IDLE_MIN_RMS", "0.014"))
+MAX_UTTERANCE_S = float(os.getenv("ME4_MAX_UTTERANCE_S", "35.0"))  # Safety cap against stuck VAD streaming
+VAD_HANG_TIME_S = float(os.getenv("ME4_VAD_HANG_MS", "600")) / 1000.0  # Trailing silence buffer after speech
 
 
 class LocalVADBargeInProcessor(FrameProcessor):
@@ -184,6 +186,12 @@ class LocalVADBargeInProcessor(FrameProcessor):
         # 1. SPEAKER ACTIVE (Berry is talking -> AEC-backed fast barge-in)
         # -----------------------------------------------------------------
         if speaker_active:
+            # While a short local WAV filler clip plays (<1.5s), suppress self-interruption
+            # and emit ZERO frames downstream to Gemini Live.
+            if self.transport and getattr(self.transport, "is_filler_playing", False):
+                self._reset_barge_state()
+                return
+
             self._pb_frames += 1
             conf = float(self.vad.voice_confidence(pcm)[0]) if len(pcm) >= 512 else 0.0
 
@@ -254,13 +262,8 @@ class LocalVADBargeInProcessor(FrameProcessor):
                     await asyncio.sleep(0.001)
                 return
 
-            # While Berry speaks and no barge-in confirmed, send digital silence to Gemini
-            silent_frame = InputAudioRawFrame(
-                audio=b"\x00" * len(pcm),
-                sample_rate=frame.sample_rate,
-                num_channels=frame.num_channels,
-            )
-            await self.push_frame(silent_frame, direction)
+            # While Berry speaks and no barge-in confirmed, emit ZERO frames downstream
+            # (strict VAD gating: zero silent PCM streamed to Gemini Live during playback).
             return
 
         # -----------------------------------------------------------------
@@ -320,8 +323,14 @@ class LocalVADBargeInProcessor(FrameProcessor):
 
         silence_dur = now - self.last_speech_ts
         voice_dur = self.last_speech_ts - self.speech_start_ts
+        total_turn_dur = now - self.speech_start_ts
         silence_threshold = (VAD_STOP_SPEECH_MS / 1000.0) if VAD_STOP_SPEECH_MS else 0.75
-        is_end = (vad_state == VADState.QUIET and silence_dur >= 0.55) or (silence_dur >= silence_threshold)
+        hang_s = max(0.35, min(VAD_HANG_TIME_S, silence_threshold))
+        is_end = (
+            (vad_state == VADState.QUIET and silence_dur >= hang_s)
+            or (silence_dur >= silence_threshold)
+            or (total_turn_dur >= MAX_UTTERANCE_S)
+        )
 
         if is_end:
             self.user_speaking = False

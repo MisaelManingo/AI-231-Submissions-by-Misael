@@ -148,6 +148,7 @@ class GMarkAudioOutputTransport(FrameProcessor):
         self.model_speaking = False
         self.playback_start_ts = 0.0
         self.last_audio_played_ts = 0.0
+        self.filler_playing_until = 0.0
         self.lock = threading.Lock()
         self.hw_rate = AUDIO_HARDWARE_RATE
         self.publisher = None
@@ -168,6 +169,7 @@ class GMarkAudioOutputTransport(FrameProcessor):
             self.model_speaking = False
             self.playback_start_ts = 0.0
             self.last_audio_played_ts = 0.0
+            self.filler_playing_until = 0.0
             self._flush_requested.set()
 
         t_silent = time.perf_counter()
@@ -184,6 +186,40 @@ class GMarkAudioOutputTransport(FrameProcessor):
                 self.publisher.set_state("listening")
             print(f"⚡ [BARGE-IN]: Playback flushed in {elapsed_ms:.2f}ms.", flush=True)
         return elapsed_ms
+
+    def play_local_pcm_48k(self, stereo_48k: np.ndarray, *, guard_extra_s: float = 0.16) -> float:
+        """
+        Queues preloaded 48 kHz float32 stereo PCM (local WAV filler) directly into
+        the AEC-referenced playback queue (PipeWire berry_aec_sink / PortAudio).
+        Returns clip duration in seconds.
+        """
+        if stereo_48k is None or len(stereo_48k) == 0:
+            return 0.0
+        scaled = (stereo_48k * self.speaker_gain).astype(np.float32)
+        dur_s = len(scaled) / float(self.hw_rate)
+        now = time.perf_counter()
+        with self.lock:
+            self.is_playing = True
+            self.last_audio_played_ts = now
+            self.filler_playing_until = max(self.filler_playing_until, now + dur_s + guard_extra_s)
+        if self.hw_mgr:
+            try:
+                self.hw_mgr.on_speaking()
+            except Exception:
+                pass
+        if getattr(self, "publisher", None):
+            try:
+                self.publisher.set_state("speaking", level=0.45)
+            except Exception:
+                pass
+        block = 960  # 20 ms chunks @ 48 kHz
+        for off in range(0, len(scaled), block):
+            chunk = scaled[off : off + block]
+            try:
+                self.playback_queue.put_nowait(chunk)
+            except queue.Full:
+                break
+        return dur_s
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -324,6 +360,14 @@ class GMarkAudioSystem:
     def model_speaking(self) -> bool:
         with self.output.lock:
             return bool(self.output.model_speaking)
+
+    @property
+    def is_filler_playing(self) -> bool:
+        with self.output.lock:
+            return time.perf_counter() < self.output.filler_playing_until
+
+    def play_local_pcm_48k(self, stereo_48k: np.ndarray, *, guard_extra_s: float = 0.16) -> float:
+        return self.output.play_local_pcm_48k(stereo_48k, guard_extra_s=guard_extra_s)
 
     def cancel_playback_immediately(self) -> float:
         ms = self.output.cancel_playback_immediately()

@@ -16,6 +16,13 @@ from typing import Any, Callable
 
 
 VALID_TEXT_MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen")
+VALID_AGY_MODELS = (
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+)
 VALID_IMAGE_MODELS = (
     "gemini-3.1-flash-lite-image",
     "gemini-3.1-flash-image",
@@ -24,6 +31,8 @@ VALID_IMAGE_MODELS = (
 )
 VALID_AUDIO_MODELS = ("lyria-3-clip-preview", "lyria-3-pro-preview", "lyria-3.5")
 VALID_EFFORT_LEVELS = ("LOW", "MEDIUM", "HIGH")
+VALID_LANGUAGE_MODES = ("en_fil", "en_only")
+VALID_CODING_BACKENDS = ("agy_cli", "gemini_api")
 
 
 @dataclass
@@ -33,9 +42,13 @@ class BerrySettings:
     live_transcription: bool = True
     wake_word_enabled: bool = True
     dark_mode: bool = False
+    language_mode: str = "en_fil"  # "en_fil" (English + Filipino default) | "en_only" (restart-only)
 
-    # Model dropdowns (Tier 1 cost-conscious defaults)
-    coding_model: str = "gemini-3.8-flash"
+    # Model & Coding Backend dropdowns (Tier 1 cost-conscious defaults)
+    coding_backend: str = "agy_cli"  # "agy_cli" (Pro $0 -> Flash fallback) | "gemini_api"
+    agy_model: str = "gemini-4-hydrogen"  # Separate model for headless agy CLI (Pro $0)
+    coding_model: str = "gemini-3.8-flash"  # Gemini API direct / fallback coding model
+    coding_max_tokens: int = 120_000  # Token budget for Gemini API coding tasks (20k - 300k)
     search_model: str = "gemini-3.8-flash"
     rag_model: str = "gemini-3.8-flash"
     image_model: str = "gemini-3.1-flash-lite-image"
@@ -86,6 +99,10 @@ class BerrySettings:
         return groups
 
     def validate(self) -> None:
+        if str(self.agy_model).lower() not in VALID_AGY_MODELS:
+            self.agy_model = "gemini-4-hydrogen"
+        else:
+            self.agy_model = str(self.agy_model).lower()
         if self.coding_model not in VALID_TEXT_MODELS:
             self.coding_model = "gemini-3.8-flash"
         if self.search_model not in VALID_TEXT_MODELS:
@@ -100,6 +117,18 @@ class BerrySettings:
             self.effort_level = "MEDIUM"
         else:
             self.effort_level = str(self.effort_level).upper()
+        if str(self.language_mode).lower() not in VALID_LANGUAGE_MODES:
+            self.language_mode = "en_fil"
+        else:
+            self.language_mode = str(self.language_mode).lower()
+        if str(self.coding_backend).lower() not in VALID_CODING_BACKENDS:
+            self.coding_backend = "agy_cli"
+        else:
+            self.coding_backend = str(self.coding_backend).lower()
+        try:
+            self.coding_max_tokens = max(20_000, min(300_000, int(self.coding_max_tokens)))
+        except Exception:
+            self.coding_max_tokens = 120_000
         pages = [int(p) for p in self.lcd_pages if 1 <= int(p) <= 6]
         self.lcd_pages = pages or [1, 2, 3]
 

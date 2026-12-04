@@ -37,6 +37,7 @@ _LED_IDLE = (1, 1, 1) if _MATCH_GUI else (1, 1, 0)
 _LED_LISTENING = (1, 0, 0.15) if _MATCH_GUI else (1, 1, 0)
 _LED_THINKING = (0.45, 0, 1) if _MATCH_GUI else (0, 0, 1)
 _LED_SPEAKING = (0, 0.75, 0.6) if _MATCH_GUI else (0, 1, 0)
+_LED_SLEEPING = (0.35, 0.45, 0.85) if _MATCH_GUI else (0.5, 0.5, 0.0)
 
 
 class StatusRGBLED:
@@ -45,6 +46,7 @@ class StatusRGBLED:
         self.mock = mock or MOCK_HARDWARE or (RGBLED is None)
         self.led = None
         self.current_state = "OFF"
+        self.is_blinking = False
 
         if not self.mock:
             try:
@@ -57,6 +59,7 @@ class StatusRGBLED:
     def set_listening(self):
         """User speaking (GUI: red). Previously shared set_yellow()."""
         self.current_state = "LISTENING"
+        self.is_blinking = False
         if not self.mock and self.led is not None:
             try:
                 self.led.color = _LED_LISTENING
@@ -66,6 +69,7 @@ class StatusRGBLED:
     def set_yellow(self):
         """Idle / standing by (name kept for compatibility; GUI scheme: white)."""
         self.current_state = "YELLOW (Listening)"
+        self.is_blinking = False
         if not self.mock and self.led is not None:
             try:
                 self.led.color = _LED_IDLE
@@ -75,6 +79,7 @@ class StatusRGBLED:
     def set_blue(self):
         """Thinking / Processing / Tool calling."""
         self.current_state = "BLUE (Thinking)"
+        self.is_blinking = False
         if not self.mock and self.led is not None:
             try:
                 self.led.color = _LED_THINKING
@@ -84,6 +89,7 @@ class StatusRGBLED:
     def set_green(self):
         """Speaking / Playing response."""
         self.current_state = "GREEN (Speaking)"
+        self.is_blinking = False
         if not self.mock and self.led is not None:
             try:
                 self.led.color = _LED_SPEAKING
@@ -93,14 +99,49 @@ class StatusRGBLED:
     def set_red(self):
         """Error / Barged in / Alert."""
         self.current_state = "RED (Alert/Error)"
+        self.is_blinking = False
         if not self.mock and self.led is not None:
             try:
                 self.led.color = (1, 0, 0)
             except Exception:
                 pass
 
+    def set_sleeping(
+        self,
+        on_time: float = 0.65,
+        off_time: float = 1.35,
+        fade_in_time: float = 0.35,
+        fade_out_time: float = 0.35,
+    ):
+        """Gentle slow blink signifying PAUSED / sleeping state (live session warm, mic muted)."""
+        self.current_state = "SLEEPING (Blinking)"
+        self.is_blinking = True
+        if not self.mock and self.led is not None:
+            try:
+                self.led.blink(
+                    on_time=on_time,
+                    off_time=off_time,
+                    fade_in_time=fade_in_time,
+                    fade_out_time=fade_out_time,
+                    on_color=_LED_SLEEPING,
+                    off_color=(0, 0, 0),
+                    background=True,
+                )
+            except Exception:
+                try:
+                    self.led.blink(
+                        on_time=on_time,
+                        off_time=off_time,
+                        on_color=_LED_SLEEPING,
+                        off_color=(0, 0, 0),
+                        background=True,
+                    )
+                except Exception:
+                    pass
+
     def off(self):
         self.current_state = "OFF"
+        self.is_blinking = False
         if not self.mock and self.led is not None:
             try:
                 self.led.off()

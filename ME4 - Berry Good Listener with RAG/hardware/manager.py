@@ -55,6 +55,7 @@ class HardwareManager:
 
         # 7. GUI State Publisher (optional hook)
         self.publisher = None
+        self._sleeping = False
 
         # Initialize to Idle State
         self.on_idle()
@@ -65,10 +66,29 @@ class HardwareManager:
     # -------------------------------------------------------------------------
     def update_vu(self, rms: float):
         """Updates live VU meter on LCD row 1."""
+        if getattr(self, "_sleeping", False):
+            return
         self.lcd.update_vu(rms)
+
+    def on_sleeping(self):
+        """Assistant is PAUSED/sleeping — blink RGB status LED slowly to signify sleep."""
+        self._sleeping = True
+        self.status_led.set_sleeping()
+        self.lcd.show_status("SLEEPING", "Say 'wake up'", rms=0.0)
+        if getattr(self, "publisher", None):
+            self.publisher.set_state("paused")
+
+    def on_wake(self):
+        """Exits sleeping state and returns to normal solid idle LED."""
+        self._sleeping = False
+        self.on_idle()
 
     def on_idle(self):
         """Assistant is standing by and listening for speech."""
+        if getattr(self, "_sleeping", False):
+            if not getattr(self.status_led, "is_blinking", False):
+                self.on_sleeping()
+            return
         self.status_led.set_yellow()
         self.lcd.show_status("LISTENING", "Ready for speech", rms=0.0)
         if getattr(self, "publisher", None):
@@ -80,6 +100,8 @@ class HardwareManager:
 
     def on_user_speaking(self, rms: float = 0.0):
         """User is actively talking."""
+        if getattr(self, "_sleeping", False):
+            return
         self.status_led.set_listening()  # was set_yellow(); distinct listening colour to match GUI
         self.lcd.show_status("LISTENING", "User speaking...", rms=rms)
         if getattr(self, "publisher", None):
@@ -87,6 +109,8 @@ class HardwareManager:
 
     def on_thinking(self, action_name: str = "Processing..."):
         """Model or tool execution is in progress."""
+        if getattr(self, "_sleeping", False):
+            return
         self.status_led.set_blue()
         self.lcd.show_status("THINKING", action_name, rms=0.0)
         if getattr(self, "publisher", None):
@@ -94,6 +118,8 @@ class HardwareManager:
 
     def on_speaking(self, rms: float = 0.0):
         """Agent is actively streaming audio response on speaker."""
+        if getattr(self, "_sleeping", False):
+            return
         self.status_led.set_green()
         self.lcd.show_status("SPEAKING", "Voice output active", rms=rms)
         if getattr(self, "publisher", None):
@@ -101,6 +127,8 @@ class HardwareManager:
 
     def on_barge_in(self):
         """User interrupted model playback."""
+        if getattr(self, "_sleeping", False):
+            return
         self.status_led.set_yellow()
         self.lcd.show_status("BARGE_IN", "Interrupted!", rms=0.1)
         if getattr(self, "publisher", None):

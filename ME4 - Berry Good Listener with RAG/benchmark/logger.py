@@ -41,7 +41,7 @@ class BenchmarkLogger:
 
     def __init__(self, log_path=BENCHMARK_LOG_PATH):
         self.log_path = Path(log_path)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.turn_counter = 0
 
         # Current turn state
@@ -56,31 +56,34 @@ class BenchmarkLogger:
                     writer = csv.writer(f)
                     writer.writerow(self.HEADERS)
 
+    def _start_new_turn_unlocked(self):
+        self.turn_counter += 1
+        self.current_turn = {
+            "turn_id": self.turn_counter,
+            "timestamp_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "user_speech_end_ts": None,
+            "model_first_audio_ts": None,
+            "speaker_first_audio_ts": None,
+            "tool_name": None,
+            "tool_start_ts": None,
+            "tool_finish_ts": None,
+            "tool_duration_ms": 0.0,
+            "barge_in_detected": False,
+            "barge_in_user_start_ts": None,
+            "barge_in_silent_ts": None,
+            "barge_in_stop_ms": 0.0,
+        }
+
     def start_new_turn(self):
         """Starts a fresh turn context."""
         with self.lock:
-            self.turn_counter += 1
-            self.current_turn = {
-                "turn_id": self.turn_counter,
-                "timestamp_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "user_speech_end_ts": None,
-                "model_first_audio_ts": None,
-                "speaker_first_audio_ts": None,
-                "tool_name": None,
-                "tool_start_ts": None,
-                "tool_finish_ts": None,
-                "tool_duration_ms": 0.0,
-                "barge_in_detected": False,
-                "barge_in_user_start_ts": None,
-                "barge_in_silent_ts": None,
-                "barge_in_stop_ms": 0.0,
-            }
+            self._start_new_turn_unlocked()
 
     def record_user_speech_end(self, ts=None):
         ts = ts or time.perf_counter()
         with self.lock:
             if not self.current_turn:
-                self.start_new_turn()
+                self._start_new_turn_unlocked()
             self.current_turn["user_speech_end_ts"] = ts
 
     def record_model_first_audio(self, ts=None):
@@ -101,7 +104,7 @@ class BenchmarkLogger:
         ts = ts or time.perf_counter()
         with self.lock:
             if not self.current_turn:
-                self.start_new_turn()
+                self._start_new_turn_unlocked()
             self.current_turn["tool_name"] = tool_name
             self.current_turn["tool_start_ts"] = ts
 
@@ -117,7 +120,7 @@ class BenchmarkLogger:
     def record_barge_in(self, start_ts: float, silent_ts: float):
         with self.lock:
             if not self.current_turn:
-                self.start_new_turn()
+                self._start_new_turn_unlocked()
             self.current_turn["barge_in_detected"] = True
             self.current_turn["barge_in_user_start_ts"] = start_ts
             self.current_turn["barge_in_silent_ts"] = silent_ts

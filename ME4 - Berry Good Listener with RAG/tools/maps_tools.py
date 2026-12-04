@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import os
 
+from core.retry import call_with_retry
 from tools.registry import ToolContext, register_tool
 
 
-@register_tool(group="maps", slow=True, ack_phrase="Checking Google Maps now.")
+@register_tool(group="maps", slow=True, ack_phrase="Checking Google Maps now.", filler_category="maps")
 def search_maps(ctx: ToolContext, query: str) -> str:
     """
     Finds nearby places, landmarks, hours, or directions using Google Maps grounding anchored to
@@ -48,7 +49,12 @@ def search_maps(ctx: ToolContext, query: str) -> str:
         f"User is near {label} ({lat:.4f}, {lon:.4f}). "
         f"Answer concisely in 2-3 spoken plain-text sentences (no markdown): {query}"
     )
-    resp = client.models.generate_content(model=model, contents=prompt, config=cfg)
+    resp = call_with_retry(
+        lambda: client.models.generate_content(model=model, contents=prompt, config=cfg),
+        max_attempts=3,
+        base_delay=1.0,
+        label=f"search_maps({model})",
+    )
     if ctx.token_tracker:
         ctx.token_tracker.record_usage_metadata(model, getattr(resp, "usage_metadata", None))
     text = " ".join((resp.text or "").split())

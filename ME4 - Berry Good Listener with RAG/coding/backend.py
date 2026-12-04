@@ -20,13 +20,99 @@ import asyncio
 import json
 import os
 import re
+import shutil
+import subprocess
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .sandbox import WorkspaceSandbox
+from core.retry import call_with_retry
+from .sandbox import (
+    SCRUBBED_ENV_KEYS,
+    WorkspaceSandbox,
+    check_text_for_dangerous_commands,
+)
+
+_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
+_QUOTA_OR_AUTH_MARKERS = (
+    "429",
+    "quota",
+    "rate limit",
+    "rate_limit",
+    "resource_exhausted",
+    "exhausted",
+    "capacity",
+    "too many requests",
+    "unauthenticated",
+    "not logged in",
+    "login required",
+    "sign in",
+    "authentication",
+)
+
+
+def _format_concise_coding_summary(
+    raw_text: str,
+    slug: str,
+    files_written: list[str],
+    *,
+    max_chars: int = 320,
+) -> str:
+    """Enforces 2-3 sentence tool-return hygiene: strips raw code blocks and caps summary length."""
+    cleaned = _CODE_FENCE_RE.sub("", str(raw_text or "")).strip()
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        flist = ", ".join(files_written[:4]) if files_written else "project files"
+        return f"Finished coding in workspace/{slug}/ ({len(files_written)} files: {flist})."
+    # Keep at most 3 sentences and <= max_chars
+    sents = re.split(r"(?<=[.!?])\s+", cleaned)
+    short = " ".join(sents[:3])
+    if len(short) > max_chars:
+        short = short[: max_chars - 3].rsplit(" ", 1)[0].rstrip(".,;:") + "..."
+    if files_written and slug not in short:
+        flist = ", ".join(Path(f).name for f in files_written[:4])
+        suffix = f" Saved in workspace/{slug}/ ({flist})."
+        if len(short) + len(suffix) <= max_chars + 60:
+            short = short.rstrip(".") + "." + suffix
+    return short
+
+
+def resolve_agy_model(agy_model: str = "gemini-4-hydrogen", effort_level: str = "MEDIUM") -> str:
+    """Combines the dedicated AGY CLI model setting + Effort level into a valid `agy --model` ID.
+
+    `agy models` encodes effort directly into model IDs (e.g. `gemini-4-hydrogen-medium`,
+    `gemini-4-carbon-high`, `claude-sonnet-5-5-medium`).
+    """
+    m = (agy_model or "gemini-4-hydrogen").replace("models/", "").strip().lower()
+    eff = (effort_level or "MEDIUM").strip().lower()
+    if eff not in ("low", "medium", "high"):
+        eff = "medium"
+    if any(m.endswith(sfx) for sfx in ("-low", "-medium", "-high", "-xhigh")):
+        return m
+    if m in ("gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-neon", "claude-sonnet-5-5", "claude-opus-5-5"):
+        return f"{m}-{eff}"
+    if m == "gemini-3.5-flash-lite":
+        return "gemini-4-hydrogen-low"
+    return f"gemini-4-hydrogen-{eff}"
+
+
+def find_agy_binary() -> Optional[str]:
+    """Locates the installed Antigravity CLI (`agy`) binary on Raspberry Pi 5."""
+    candidates = [
+        os.getenv("ME4_AGY_BIN", ""),
+        os.getenv("ANTIGRAVITY_AGENTAPI_EXE", ""),
+        shutil.which("agy") or "",
+        str(Path.home() / ".gemini" / "bin" / "agy"),
+        str(Path.home() / ".gemini" / "antigravity" / "bin" / "agy"),
+        str(Path.home() / ".local" / "bin" / "agy"),
+        "/usr/local/bin/agy",
+    ]
+    for c in candidates:
+        if c and Path(c).is_file() and os.access(c, os.X_OK):
+            return c
+    return None
 
 
 @dataclass
@@ -179,12 +265,17 @@ class GeminiCodingBackend(CodingBackend):
         s = self.settings_mgr.current if self.settings_mgr else None
         model = s.coding_model if s else "gemini-3.8-flash"
         effort = s.effort_level if s else "MEDIUM"
+        token_budget = int(getattr(s, "coding_max_tokens", self.max_total_tokens) or self.max_total_tokens) if s else self.max_total_tokens
 
         client = genai.Client(api_key=self.api_key)
         tools = self._build_declarations()
         sys_inst = (
             f"You are Berry's local software engineer on Raspberry Pi 5. "
             f"Put all project files inside relative folder '{slug}/'. "
+            f"For websites: build a rich, polished, visually engaging, responsive single-page index.html "
+            f"(with embedded CSS/JS, well-structured sections, cards/timelines/filters — substantial and thorough, "
+            f"not a tiny 2-paragraph stub, yet lean enough to finish cleanly in one file unless the user explicitly "
+            f"asks for multiple separate pages). Always include the footer 'Created by Berry Good Listener on Raspberry Pi 5'. "
             f"Write complete, clean, working code with no placeholders, then verify syntax/tests with run_command. "
             f"End with a concise 1-2 sentence plain-text summary (read aloud)."
         )
@@ -203,10 +294,10 @@ class GeminiCodingBackend(CodingBackend):
         for step in range(1, self.max_steps + 1):
             if cancel_event and cancel_event.is_set():
                 return CodingResult(False, "Coding task cancelled.", project_dir, files_written, step, total_tokens)
-            if total_tokens >= self.max_total_tokens:
+            if total_tokens >= token_budget:
                 return CodingResult(
                     True,
-                    f"Stopped at token budget ({total_tokens:,} tokens). Files saved in workspace/{slug}/.",
+                    f"Stopped at token budget ({total_tokens:,}/{token_budget:,} tokens). Files saved in workspace/{slug}/.",
                     project_dir,
                     files_written,
                     step,
@@ -222,10 +313,15 @@ class GeminiCodingBackend(CodingBackend):
             except Exception:
                 pass
 
-            resp = client.models.generate_content(
-                model=model,
-                contents=contents,
-                config=types.GenerateContentConfig(**cfg_kwargs),
+            resp = call_with_retry(
+                lambda: client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**cfg_kwargs),
+                ),
+                max_attempts=3,
+                base_delay=1.2,
+                label=f"Coding({model})",
             )
             um = getattr(resp, "usage_metadata", None)
             if um:
@@ -253,8 +349,398 @@ class GeminiCodingBackend(CodingBackend):
                 )
             contents.append(types.Content(role="user", parts=resp_parts))
 
-        summary = final_text or f"Finished coding '{task_name}' in workspace/{slug}/ ({len(files_written)} files)."
+        summary = _format_concise_coding_summary(final_text, slug, files_written)
         return CodingResult(True, summary, project_dir, files_written, step, total_tokens)
+
+
+class AgyCLICodingBackend(CodingBackend):
+    """
+    Primary $0.00 API-credit coding backend delegating to headless Antigravity CLI (`agy -p`)
+    using the user's authenticated Google AI Pro subscription quota.
+
+    Security & fallback guarantees:
+    - Runs pre-flight dangerous-command screening on task instructions.
+    - Executes strictly inside `cwd=workspace/<slug>/` with `--mode auto` (never
+      `--dangerously-skip-permissions`) and strips GEMINI_API_KEY / GOOGLE_API_KEY /
+      GH_TOKEN / GITHUB_TOKEN from child env so Pro OAuth quota is always used ($0 API burn)
+      and secrets/GitHub push remain guarded by `tools/github_tools.py`.
+    - Verifies no escaping symlinks were created inside `workspace/<slug>/`.
+    - Automatically falls back to `GeminiCodingBackend` (`gemini-3.8-flash`) if `agy` is
+      unavailable, unauthenticated, times out, or hits Pro quota/rate limits.
+    """
+
+    name = "agy_cli"
+
+    def __init__(
+        self,
+        workspace_root: Path,
+        settings_mgr=None,
+        token_tracker=None,
+        fallback_backend: Optional[CodingBackend] = None,
+        timeout_s: int = 180,
+    ):
+        self.workspace_root = Path(workspace_root).resolve()
+        self.sandbox = WorkspaceSandbox(self.workspace_root)
+        self.settings_mgr = settings_mgr
+        self.token_tracker = token_tracker
+        self.timeout_s = max(30, int(timeout_s))
+        self.fallback = fallback_backend or GeminiCodingBackend(
+            self.workspace_root,
+            settings_mgr=settings_mgr,
+            token_tracker=token_tracker,
+        )
+
+    def _build_child_env(self) -> dict[str, str]:
+        """
+        Preserves HOME/PATH and desktop D-Bus keyring access for Google AI Pro OAuth
+        credentials while scrubbing all API keys/secrets and SSH_* vars (so `agy`
+        always reads the desktop keyring token store consistently).
+        """
+        env = {}
+        for k, v in os.environ.items():
+            if k in SCRUBBED_ENV_KEYS or any(tok in k.upper() for tok in ("API_KEY", "SECRET", "TOKEN")):
+                continue
+            if k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+                continue
+            env[k] = v
+        # Ensure desktop keyring D-Bus socket is reachable for Pro OAuth token lookup
+        dbus_sock = Path(f"/run/user/{os.getuid()}/bus")
+        if "DBUS_SESSION_BUS_ADDRESS" not in env and dbus_sock.exists():
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={dbus_sock}"
+        # Ensure agy binary directories are in PATH
+        extra_paths = [
+            str(Path.home() / ".gemini" / "bin"),
+            str(Path.home() / ".gemini" / "antigravity" / "bin"),
+            str(Path.home() / ".local" / "bin"),
+        ]
+        cur_path = env.get("PATH", "")
+        env["PATH"] = ":".join(p for p in [*extra_paths, cur_path] if p)
+        return env
+
+    @staticmethod
+    def _snapshot_files(project_dir: Path) -> dict[str, float]:
+        snap: dict[str, float] = {}
+        if not project_dir.exists():
+            return snap
+        for p in project_dir.rglob("*"):
+            if ".git" in p.parts:
+                continue
+            if p.is_file():
+                try:
+                    snap[str(p.relative_to(project_dir))] = p.stat().st_mtime
+                except OSError:
+                    pass
+        return snap
+
+    def _verify_no_escaping_symlinks(self, project_dir: Path) -> None:
+        """Removes any symlink pointing outside workspace_root as defense-in-depth."""
+        for p in project_dir.rglob("*"):
+            if p.is_symlink():
+                real_p = Path(os.path.realpath(p))
+                try:
+                    real_p.relative_to(self.workspace_root)
+                except ValueError:
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+
+    def _run_fallback(
+        self,
+        reason: str,
+        task_name: str,
+        instructions: str,
+        cancel_event: Optional[threading.Event],
+        on_step: Optional[Callable[[str], None]],
+    ) -> CodingResult:
+        print(f"↪️  [AGY CLI]: {reason}; falling back to GeminiCodingBackend.", flush=True)
+        if on_step:
+            on_step("Fallback -> gemini-3.8-flash")
+        return self.fallback.run_task(
+            task_name=task_name,
+            instructions=instructions,
+            cancel_event=cancel_event,
+            on_step=on_step,
+        )
+
+    def run_task(
+        self,
+        task_name: str,
+        instructions: str,
+        cancel_event: Optional[threading.Event] = None,
+        on_step: Optional[Callable[[str], None]] = None,
+    ) -> CodingResult:
+        # Pre-flight defense-in-depth safety check before launching any coding agent
+        check_text_for_dangerous_commands(instructions)
+
+        agy_bin = find_agy_binary()
+        if not agy_bin:
+            return self._run_fallback("`agy` CLI binary not found", task_name, instructions, cancel_event, on_step)
+
+        slug = re.sub(r"[^a-z0-9]+", "_", task_name.lower()).strip("_")[:40] or "project"
+        project_dir = self.workspace_root / slug
+        project_dir.mkdir(parents=True, exist_ok=True)
+        before_snap = self._snapshot_files(project_dir)
+
+        s = self.settings_mgr.current if self.settings_mgr else None
+        agy_base_model = getattr(s, "agy_model", "gemini-4-hydrogen") if s else "gemini-4-hydrogen"
+        effort = s.effort_level if s else "MEDIUM"
+        agy_model = resolve_agy_model(agy_base_model, effort)
+
+        scoped_prompt = (
+            f"You are Berry's sandboxed software engineer working strictly inside the current directory ({project_dir}).\n"
+            "STRICT SAFETY & TOOL RULES:\n"
+            "- Only create, read, edit, or test files inside this current project directory.\n"
+            "- NEVER read or modify parent folders, .env, ~/.ssh, /etc, or any file outside this folder.\n"
+            "- NEVER run sudo, rm -rf /, curl|sh, git push --force, or gh repo delete.\n"
+            "- Do NOT push to GitHub yourself (Berry's dedicated GitHub tools handle commits/pushes after user confirmation).\n"
+            "- IMPORTANT: Use ONLY file tools (list_dir, view_file, write_to_file, replace_file_content) to inspect "
+            "and create/edit files. Do NOT call run_command (not even ls) unless strictly needed to run a test script, "
+            "because headless mode auto-denies unapproved shell commands.\n"
+            "- For websites: create a rich, polished, visually engaging, responsive single-page index.html "
+            "(with embedded CSS/JS, well-structured sections, interactive filters/cards/timelines — substantial and "
+            "informative, NOT a tiny 2-paragraph stub, yet lean enough to build cleanly in one file unless the user "
+            "explicitly asks for multiple separate HTML pages).\n"
+            "- For any webpage footer, display 'Created by Berry Good Listener on Raspberry Pi 5'.\n"
+            "- Write clean, complete, working code to disk before finishing.\n"
+            "- End with a concise 2-3 sentence plain-text summary (no code blocks) suitable to be read aloud.\n\n"
+            f"Task: {task_name}\n"
+            f"Instructions:\n{instructions}"
+        )
+
+        # Session-only permission policy: allow safe read/test commands inside --sandbox while denying dangerous ops.
+        session_settings = json.dumps(
+            {
+                "permissions": {
+                    "allow": [
+                        "command(ls*)",
+                        "command(python3*)",
+                        "command(pytest*)",
+                        "command(node*)",
+                        "command(git status*)",
+                        "command(git diff*)",
+                    ],
+                    "deny": [
+                        "command(sudo*)",
+                        "command(rm -rf /*)",
+                        "command(curl*)",
+                        "command(wget*)",
+                        "command(git push*)",
+                        "command(gh repo delete*)",
+                    ],
+                }
+            }
+        )
+
+        argv = [
+            agy_bin,
+            "-p",
+            scoped_prompt,
+            "--mode",
+            "accept-edits",
+            "--sandbox",
+            "--disable-slash-commands",
+            "--output-format",
+            "stream-json",
+            "--model",
+            agy_model,
+            "--settings",
+            session_settings,
+            "--print-timeout",
+            f"{self.timeout_s}s",
+        ]
+
+        if on_step:
+            on_step(f"Running agy ({agy_model}, Pro $0)")
+
+        proc: Optional[subprocess.Popen] = None
+        stdout_lines: list[str] = []
+        stderr_chunks: list[str] = []
+        final_chunks: list[str] = []
+        denied_actions: list[str] = []
+        steps = 0
+
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(project_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=self._build_child_env(),
+            )
+
+            def _read_stderr():
+                if proc and proc.stderr:
+                    stderr_chunks.append(proc.stderr.read())
+
+            t_err = threading.Thread(target=_read_stderr, daemon=True)
+            t_err.start()
+
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    proc.terminate()
+                    return CodingResult(False, "Coding task cancelled.", project_dir, [], steps, 0)
+                line = raw_line.strip()
+                if not line:
+                    continue
+                stdout_lines.append(line)
+                try:
+                    ev = json.loads(line)
+                    if isinstance(ev, dict):
+                        # Parse agy stream-json v2 events (`event`: `step_update` / `result`) AND flat events
+                        su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else None
+                        res_obj = ev.get("result") if isinstance(ev.get("result"), dict) else None
+
+                        if su is not None:
+                            if su.get("step_type") == "tool" and su.get("state") == "ACTIVE":
+                                steps += 1
+                                tname = su.get("tool_name") or "tool"
+                                if on_step:
+                                    on_step(f"agy: {str(tname)[:20]} ({steps})")
+                        elif res_obj is not None:
+                            resp_txt = res_obj.get("response")
+                            if isinstance(resp_txt, str) and resp_txt.strip():
+                                final_chunks = [resp_txt.strip()]
+                            for da in res_obj.get("denied_actions") or []:
+                                if isinstance(da, dict):
+                                    denied_actions.append(str(da.get("display_name") or da.get("action") or "tool"))
+                                else:
+                                    denied_actions.append(str(da))
+                        else:
+                            etype = str(ev.get("type", "")).lower()
+                            if "tool" in etype or ev.get("tool_name") or ev.get("name"):
+                                steps += 1
+                                tname = ev.get("tool_name") or ev.get("name") or etype
+                                if on_step:
+                                    on_step(f"agy: {str(tname)[:20]} ({steps})")
+                            for key in ("result", "text", "response", "output", "message", "delta"):
+                                val = ev.get(key)
+                                if isinstance(val, str) and val.strip():
+                                    if key in ("result", "response", "output"):
+                                        final_chunks = [val.strip()]
+                                    else:
+                                        final_chunks.append(val.strip())
+                                    break
+                except json.JSONDecodeError:
+                    final_chunks.append(line)
+
+            rc = proc.wait(timeout=15)
+            t_err.join(timeout=2)
+        except subprocess.TimeoutExpired:
+            if proc:
+                proc.kill()
+            return self._run_fallback("agy CLI timed out", task_name, instructions, cancel_event, on_step)
+        except Exception as exc:
+            if proc and proc.poll() is None:
+                proc.kill()
+            return self._run_fallback(f"agy CLI launch error ({exc})", task_name, instructions, cancel_event, on_step)
+
+        stderr_txt = "".join(stderr_chunks).strip()
+        combined_err = (stderr_txt + " " + " ".join(stdout_lines[-5:])).lower()
+
+        if rc != 0:
+            if any(m in combined_err for m in _QUOTA_OR_AUTH_MARKERS):
+                return self._run_fallback(
+                    "agy Pro quota/auth limit reached",
+                    task_name,
+                    instructions,
+                    cancel_event,
+                    on_step,
+                )
+            # If agy timed out AFTER already writing non-empty files, keep its work ($0)
+            # instead of throwing it away and burning paid fallback tokens.
+            if rc == 3 or "timeout" in combined_err:
+                self._verify_no_escaping_symlinks(project_dir)
+                after_snap = self._snapshot_files(project_dir)
+                partial_files = sorted(
+                    f"{slug}/{rel}"
+                    for rel, mtime in after_snap.items()
+                    if (rel not in before_snap or mtime > before_snap[rel])
+                    and (project_dir / rel).is_file()
+                    and (project_dir / rel).stat().st_size > 0
+                )
+                if partial_files:
+                    flist = ", ".join(Path(f).name for f in partial_files[:4])
+                    return CodingResult(
+                        ok=True,
+                        summary=f"Generated {len(partial_files)} file(s) ({flist}) in workspace/{slug}/ before agy hit its time limit.",
+                        project_dir=project_dir,
+                        files_written=partial_files,
+                        steps_taken=max(1, steps),
+                        tokens_used=0,
+                    )
+            return self._run_fallback(
+                f"agy exited {rc} ({stderr_txt[:120] or 'error'})",
+                task_name,
+                instructions,
+                cancel_event,
+                on_step,
+            )
+
+        self._verify_no_escaping_symlinks(project_dir)
+        after_snap = self._snapshot_files(project_dir)
+        files_written = sorted(
+            f"{slug}/{rel}"
+            for rel, mtime in after_snap.items()
+            if rel not in before_snap or mtime > before_snap[rel]
+        )
+
+        # If agy exited 0 but wrote NO files (e.g. a command was auto-denied in headless mode),
+        # automatically fall back instead of silently reporting an empty folder as success!
+        if not files_written and (denied_actions or not final_chunks):
+            reason = (
+                f"agy produced no files (denied: {', '.join(denied_actions)})"
+                if denied_actions
+                else "agy exited with no files created"
+            )
+            return self._run_fallback(reason, task_name, instructions, cancel_event, on_step)
+
+        raw_final = " ".join(final_chunks).strip()
+        summary = _format_concise_coding_summary(raw_final, slug, files_written)
+        return CodingResult(
+            ok=True,
+            summary=summary,
+            project_dir=project_dir,
+            files_written=files_written,
+            steps_taken=max(1, steps),
+            tokens_used=0,  # $0.00 Gemini API credits (Pro subscription)
+        )
+
+
+class SmartCodingBackend(CodingBackend):
+    """Dispatches coding tasks based on live Settings (`agy_cli` default -> Flash fallback, or `gemini_api`)."""
+
+    name = "smart_coding"
+
+    def __init__(self, workspace_root: Path, settings_mgr=None, token_tracker=None):
+        self.workspace_root = Path(workspace_root).resolve()
+        self.settings_mgr = settings_mgr
+        self.token_tracker = token_tracker
+        self.gemini_backend = GeminiCodingBackend(
+            self.workspace_root, settings_mgr=settings_mgr, token_tracker=token_tracker
+        )
+        self.agy_backend = AgyCLICodingBackend(
+            self.workspace_root,
+            settings_mgr=settings_mgr,
+            token_tracker=token_tracker,
+            fallback_backend=self.gemini_backend,
+        )
+
+    def run_task(
+        self,
+        task_name: str,
+        instructions: str,
+        cancel_event: Optional[threading.Event] = None,
+        on_step: Optional[Callable[[str], None]] = None,
+    ) -> CodingResult:
+        s = self.settings_mgr.current if self.settings_mgr else None
+        choice = (s.coding_backend if s else "agy_cli").lower().strip()
+        if choice == "gemini_api":
+            return self.gemini_backend.run_task(task_name, instructions, cancel_event=cancel_event, on_step=on_step)
+        return self.agy_backend.run_task(task_name, instructions, cancel_event=cancel_event, on_step=on_step)
 
 
 class AntigravityLocalSDKBackend(CodingBackend):
@@ -351,11 +837,15 @@ def create_coding_backend(
     workspace_root: Path,
     settings_mgr=None,
     token_tracker=None,
-    backend_kind: str = "gemini_local_loop",
+    backend_kind: str = "smart_coding",
 ) -> CodingBackend:
     k = os.getenv("ME4_CODING_BACKEND", backend_kind).lower().strip()
+    if k == "agy_cli":
+        return AgyCLICodingBackend(workspace_root, settings_mgr=settings_mgr, token_tracker=token_tracker)
+    if k == "gemini_local_loop" or k == "gemini_api":
+        return GeminiCodingBackend(workspace_root, settings_mgr=settings_mgr, token_tracker=token_tracker)
     if k == "antigravity_local_sdk":
         return AntigravityLocalSDKBackend(workspace_root, settings_mgr=settings_mgr)
     if k == "antigravity_remote_api":
         return AntigravityRemoteBackend(workspace_root, settings_mgr=settings_mgr)
-    return GeminiCodingBackend(workspace_root, settings_mgr=settings_mgr, token_tracker=token_tracker)
+    return SmartCodingBackend(workspace_root, settings_mgr=settings_mgr, token_tracker=token_tracker)

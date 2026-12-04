@@ -48,6 +48,7 @@ def list_documents(ctx: ToolContext) -> str:
     group="rag",
     slow=True,
     ack_phrase="Let me check the documents.",
+    filler_category="rag",
 )
 def search_documents(ctx: ToolContext, query: str, source_filter: str = "") -> str:
     """
@@ -80,7 +81,8 @@ def search_documents(ctx: ToolContext, query: str, source_filter: str = "") -> s
 
     cite_spoken = res.format_spoken_citations()
     cite_suffix = f" ({cite_spoken})" if cite_spoken else ""
-    return f"[From Reference Documents]{cite_suffix}: {res.answer}"
+    answer_concise = " ".join((res.answer or "").split())[:620]
+    return f"[From Reference Documents]{cite_suffix}: {answer_concise}"
 
 
 def _resolve_table_path(filename: str, roots: list[Path]) -> Path:
@@ -200,8 +202,8 @@ def analyze_table(
     if op == "count":
         return f"{source_cite} Count = {len(df)}."
     if op == "filter":
-        preview = df[data_cols].head(8).to_dict(orient="records")
-        return f"{source_cite} Matched {len(df)} rows. Top rows: {preview}"
+        preview = df[data_cols].head(5).to_dict(orient="records")
+        return f"{source_cite} Matched {len(df)} rows. Top rows: {preview}"[:650]
     if op in ("sum", "mean", "min", "max"):
         if not column or column not in df.columns:
             return f"{source_cite} Column '{column}' not found. Available: {data_cols}"
@@ -215,7 +217,7 @@ def analyze_table(
         grouped = df.groupby(group_by)[column].agg(agg).round(4).to_dict()
         return f"{source_cite} {agg}({column}) by {group_by}: {grouped}"
     if op == "join":
-        preview = df[data_cols].head(8).to_dict(orient="records")
-        return f"{source_cite} Joined with {join_filename} on '{join_on}': {len(df)} rows. Top: {preview}"
+        preview = df[data_cols].head(5).to_dict(orient="records")
+        return f"{source_cite} Joined with {join_filename} on '{join_on}': {len(df)} rows. Top: {preview}"[:650]
 
     return f"{source_cite} Unsupported operation '{operation}'."

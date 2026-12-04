@@ -33,9 +33,10 @@ _QUEUE_MAX = 400             # ~12 s of 32 ms frames; oldest dropped when full
 
 
 class LiveCaptionTap:
-    def __init__(self, api_key: str, publisher_getter):
+    def __init__(self, api_key: str, publisher_getter, language_codes: list[str] | None = None):
         self._api_key = api_key
         self._get_publisher = publisher_getter       # callable -> publisher or None (set after construction)
+        self._language_codes = list(CAPTION_LANGS) if language_codes is None else list(language_codes)
         self._ring = deque(maxlen=_PREROLL_FRAMES)   # recent (audio, rate) while not speaking
         self._queue = deque(maxlen=_QUEUE_MAX)       # items: ("a", bytes, rate) | ("end",)
         self._wake = None                            # asyncio.Event, created in start()
@@ -44,11 +45,10 @@ class LiveCaptionTap:
         self._recv_task = None
         self._utt_done = False                       # transcribe model finalized this utterance: ignore late interims
         self._fail_count = 0
+        self._prev_final_text = ""                   # guard against cumulative carry-over across turns
 
     # ------------------------------------------------------------------ called from the audio path (no I/O)
     def feed(self, audio: bytes, rate: int, speaking: bool):
-        if not audio:
-            return
         if speaking:
             if not self._active:
                 self._active = True
@@ -56,7 +56,8 @@ class LiveCaptionTap:
                 for a, r in self._ring:              # speech onset: include a little audio before it
                     self._queue.append(("a", a, r))
                 self._ring.clear()
-            self._queue.append(("a", audio, rate))
+            if audio:
+                self._queue.append(("a", audio, rate))
             if self._wake is not None:
                 self._wake.set()
         else:
@@ -65,7 +66,8 @@ class LiveCaptionTap:
                 self._queue.append(("end",))
                 if self._wake is not None:
                     self._wake.set()
-            self._ring.append((audio, rate))
+            if audio:
+                self._ring.append((audio, rate))
 
     # ------------------------------------------------------------------ lifecycle
     def start(self, create_task):
@@ -87,7 +89,7 @@ class LiveCaptionTap:
         client = genai.Client(api_key=self._api_key)
         config = types.LiveConnectConfig(
             response_modalities=["TEXT"],
-            input_audio_transcription=types.AudioTranscriptionConfig(language_codes=CAPTION_LANGS),
+            input_audio_transcription=types.AudioTranscriptionConfig(language_codes=self._language_codes),
         )
         backoff = 2.0
         while True:
@@ -162,20 +164,23 @@ class LiveCaptionTap:
                     if self._active:
                         self._utt_done = False       # user still talking (pause mid-utterance): keep updating
                     if interim and interim.text and not self._utt_done:
+                        disp = self._strip_prev_prefix(interim.text)
                         if CAPTION_DEBUG:
-                            print(f"📝 [CAPTIONS interim]: {interim.text!r}", flush=True)
-                        if pub:
-                            pub.publish_transcript("user", "interim", interim.text)
+                            print(f"📝 [CAPTIONS interim]: {interim.text!r} -> {disp!r}", flush=True)
+                        if pub and disp:
+                            pub.publish_transcript("user", "interim", disp)
                     final = sc.input_transcription
                     if final and final.text:
+                        disp = self._strip_prev_prefix(final.text)
                         if CAPTION_DEBUG:
-                            print(f"📝 [CAPTIONS final]: {final.text!r}", flush=True)
+                            print(f"📝 [CAPTIONS final]: {final.text!r} -> {disp!r}", flush=True)
                         # Keep the preview showing the finalized caption text until the main session's authoritative
                         # text replaces it, and ignore stragglers so a cleared preview does not reappear.
-                        if pub and not self._utt_done:
-                            pub.publish_transcript("user", "interim", final.text)
+                        if pub and disp and not self._utt_done:
+                            pub.publish_transcript("user", "interim", disp)
                         if not self._active:
                             self._utt_done = True    # speech really ended: drop straggling interims
+                            self._prev_final_text = final.text.strip()
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -183,3 +188,13 @@ class LiveCaptionTap:
                 print(f"📝 [CAPTIONS]: receiver ended ({type(e).__name__}: {e})", flush=True)
         finally:
             dead.set()
+
+    def _strip_prev_prefix(self, text: str) -> str:
+        """If the streaming transcribe session prepends the previous finalized turn, strip it cleanly."""
+        cur = (text or "").strip()
+        prev = self._prev_final_text
+        if prev and len(cur) > len(prev) and cur.lower().startswith(prev.lower()):
+            rem = cur[len(prev):].lstrip(" ,.;:!?-")
+            if rem:
+                return rem
+        return cur

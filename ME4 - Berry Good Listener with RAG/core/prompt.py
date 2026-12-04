@@ -55,11 +55,15 @@ def build_system_instruction(
 
     if bilingual:
         parts.append(
-            "Understand and reply in the user's language (English, Filipino/Tagalog, or Taglish). "
+            "Understand and reply naturally in the user's language (English, Filipino/Tagalog, or Taglish). "
+            "Match English with English, Filipino with Filipino, and Taglish naturally. "
             "Keep function arguments in English."
         )
     else:
-        parts.append("Understand and speak strictly in English.")
+        parts.append(
+            "CRITICAL LANGUAGE RULE: Understand and speak strictly in English at all times. "
+            "Never switch to Filipino or any other language."
+        )
 
     if empathy:
         parts.append(
@@ -77,7 +81,10 @@ def build_system_instruction(
         "Use your declared functions only when the user actually needs them; answer general knowledge directly. "
         "For document questions, cite the source filename and page/slide briefly aloud. If documents lack the answer, "
         "say so clearly before falling back to web search, and distinguish document facts from web facts. "
-        "Before starting slow lookups or document checks, say a brief immediate phrase like 'Let me check' or 'On it'."
+        "Do NOT speak filler phrases like 'Let me check', 'On it', or 'Sandali lang' before calling a tool — "
+        "invoke the tool immediately (the system plays a waiting cue automatically) and deliver the answer once the tool returns. "
+        "Whenever the user asks to create, build, or update a website, webpage, or code project, always delegate it "
+        "to a background coding job rather than writing raw HTML or code yourself."
     )
 
     if redundancy_confirmation:
