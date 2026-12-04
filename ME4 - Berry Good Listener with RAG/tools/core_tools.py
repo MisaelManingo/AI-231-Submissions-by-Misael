@@ -296,3 +296,113 @@ def open_in_browser(ctx: ToolContext, url: str) -> str:
         except FileNotFoundError:
             continue
     return "No browser binary found on this Raspberry Pi."
+
+
+@register_tool(group="core_local")
+def open_local_file(ctx: ToolContext, path: str) -> str:
+    """
+    Opens a local file or folder strictly inside workspace/ or knowledge/ on the Raspberry Pi screen
+    using the desktop's default application (e.g. LibreOffice Calc for .xlsx/.csv, PDF viewer for .pdf,
+    Chromium for .html, or file manager for folders).
+    Use when the user asks to open or view a generated spreadsheet, document, workspace folder, or knowledge folder.
+    path: Relative file/folder path inside workspace/ or knowledge/ (e.g. 'workspace', 'knowledge', 'reports/summary.xlsx', or a filename).
+    """
+    import difflib
+    import re
+    from config import BASE_DIR
+
+    raw = (path or "").strip()
+    if not raw or ".." in Path(raw).parts or Path(raw).is_absolute():
+        return "Refused: provide a relative path or filename inside workspace/ or knowledge/."
+
+    ws_root = (BASE_DIR / "workspace").resolve()
+    kb_root = (BASE_DIR / "knowledge").resolve()
+    low = raw.lower().rstrip("/")
+
+    target: Path | None = None
+    if low in ("workspace", "workspace folder"):
+        target = ws_root
+    elif low in ("knowledge", "knowledge folder", "rag folder"):
+        target = kb_root
+    else:
+        roots = [ws_root, kb_root]
+        rel = raw
+        if low.startswith("workspace/"):
+            rel = raw[len("workspace/") :]
+            roots = [ws_root, kb_root]
+        elif low.startswith("knowledge/"):
+            rel = raw[len("knowledge/") :]
+            roots = [kb_root, ws_root]
+
+        for r in roots:
+            cand = (r / rel).resolve()
+            try:
+                cand.relative_to(r)
+                if cand.exists():
+                    target = cand
+                    break
+            except ValueError:
+                continue
+
+        if target is None:
+            # Fuzzy-match most recently modified file inside workspace/ first, then knowledge/
+            candidates: list[Path] = []
+            for r in roots:
+                if not r.exists():
+                    continue
+                for p in r.rglob("*"):
+                    if not p.is_file():
+                        continue
+                    try:
+                        rp = p.relative_to(r)
+                    except ValueError:
+                        continue
+                    if any(part.startswith(".") for part in rp.parts):
+                        continue
+                    candidates.append(p.resolve())
+            candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            base_low = Path(rel).name.lower()
+            target = next((c for c in candidates if c.name.lower() == base_low), None)
+            if target is None and candidates:
+                qn = re.sub(r"[^a-z0-9]+", "", Path(rel).stem.lower())
+                norm_map = {re.sub(r"[^a-z0-9]+", "", c.stem.lower()): c for c in candidates}
+                if qn in norm_map:
+                    target = norm_map[qn]
+                else:
+                    for kn, c in norm_map.items():
+                        if qn and (qn in kn or kn in qn):
+                            target = c
+                            break
+                    if target is None and qn:
+                        m = difflib.get_close_matches(qn, list(norm_map.keys()), n=1, cutoff=0.45)
+                        if m:
+                            target = norm_map[m[0]]
+
+    if target is None or not target.exists():
+        return f"Could not find '{path}' inside workspace/ or knowledge/."
+
+    # Final containment & sensitive-file defense check
+    in_allowed = False
+    for r in (ws_root, kb_root):
+        try:
+            target.relative_to(r)
+            in_allowed = True
+            break
+        except ValueError:
+            pass
+    if not in_allowed or target.name.startswith("."):
+        return "Refused: path escapes workspace/ or knowledge/."
+
+    env = os.environ.copy()
+    env.setdefault("DISPLAY", ":0")
+    try:
+        subprocess.Popen(
+            ["xdg-open", str(target)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        return f"Opened '{target.name}' on the Raspberry Pi screen."
+    except FileNotFoundError:
+        return "Could not launch desktop opener (xdg-open not found)."

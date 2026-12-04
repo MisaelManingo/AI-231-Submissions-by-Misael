@@ -290,7 +290,7 @@ def test_resolve_agy_model_coding_budget_and_live_captions_turn_end(monkeypatch)
         backend = AgyCLICodingBackend(ws, fallback_backend=_NeverFallback())
         res = backend.run_task("site", "Build a site")
         args = json.loads(captured_argv.read_text())
-        assert "--mode" in args and args[args.index("--mode") + 1] == "accept-edits"
+        assert "--mode" in args and args[args.index("--mode") + 1] == "auto"
         assert "--model" in args and args[args.index("--model") + 1] == "gemini-4-hydrogen-medium"
         assert "--settings" in args
         assert res.ok is True and res.tokens_used == 0
@@ -330,4 +330,158 @@ def test_resolve_agy_model_coding_budget_and_live_captions_turn_end(monkeypatch)
     tap._prev_final_text = "Can you make a website?"
     assert tap._strip_prev_prefix("Can you make a website? Yes, please.") == "Yes, please."
     assert tap._strip_prev_prefix("What is the weather?") == "What is the weather?"
+
+
+def test_stage_knowledge_sources_read_only_gitignore_and_disabled_exclusion():
+    import pymupdf as fitz
+    from tools.coding_tools import stage_knowledge_sources
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        kb = td_p / "knowledge"
+        sub = kb / "batch"
+        sub.mkdir(parents=True)
+        proj = td_p / "workspace" / "course_site"
+        proj.mkdir(parents=True)
+
+        # Create a PDF, a markdown doc, and a disabled secret doc
+        pdf_p = sub / "Program_Syllabus.pdf"
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((50, 50), "CS 101 Introduction to Algorithms - 3 units")
+        doc.save(str(pdf_p))
+        doc.close()
+
+        disabled_p = sub / "Private_Notes.txt"
+        disabled_p.write_text("Do not expose this disabled note.", encoding="utf-8")
+        (kb / ".rag_disabled.json").write_text(json.dumps(["batch/Private_Notes.txt"]), encoding="utf-8")
+
+        # 1. Explicit staging copies PDF + creates .extracted.txt, ignores disabled file, updates .gitignore
+        staged = stage_knowledge_sources(
+            project_dir=proj,
+            knowledge_dir=kb,
+            source_files="Program_Syllabus.pdf, Private_Notes.txt",
+            task_name="course_site",
+            instructions="Build a syllabus web page.",
+        )
+        assert "sources/Program_Syllabus.pdf" in staged
+        assert "sources/Program_Syllabus.extracted.txt" in staged
+        assert all("Private_Notes" not in s for s in staged)
+        assert "CS 101 Introduction to Algorithms" in (proj / "sources" / "Program_Syllabus.extracted.txt").read_text(encoding="utf-8")
+        gi_text = (proj / ".gitignore").read_text(encoding="utf-8")
+        assert "sources/" in gi_text and ".lo_prof*/" in gi_text
+
+        # 2. Conservative auto-staging when source_files is omitted
+        proj2 = td_p / "workspace" / "auto_site"
+        proj2.mkdir(parents=True)
+        staged_auto = stage_knowledge_sources(
+            project_dir=proj2,
+            knowledge_dir=kb,
+            source_files="",
+            task_name="program_syllabus_web",
+            instructions="Make a webpage from the Program Syllabus document.",
+        )
+        assert "sources/Program_Syllabus.pdf" in staged_auto
+
+
+def test_coding_venv_path_libreoffice_sandbox_and_github_pages_push(monkeypatch):
+    from coding.sandbox import SandboxEscapeError, check_command_safety
+    import tools.github_tools as ght
+
+    with tempfile.TemporaryDirectory() as td:
+        ws = Path(td) / "workspace"
+        ws.mkdir()
+
+        # 1. AgyCLICodingBackend prepends active venv bin to PATH
+        backend = AgyCLICodingBackend(ws)
+        child_env = backend._build_child_env()
+        venv_bin = str(Path(sys.executable).resolve().parent)
+        assert child_env["PATH"].split(":")[0] == venv_bin
+
+        # 2. Sandbox allows headless libreoffice inside workspace/tmp, blocks GUI libreoffice & escaping profiles
+        check_command_safety(["libreoffice", "--headless", "--convert-to", "xlsx", "sheet.xlsx"], ws)
+        check_command_safety(
+            ["libreoffice", "-env:UserInstallation=file:///tmp/lo_safe", "--headless", "--convert-to", "xlsx", "sheet.xlsx"],
+            ws,
+        )
+        with pytest.raises(DangerousCommandError):
+            check_command_safety(["libreoffice", "sheet.xlsx"], ws)
+        with pytest.raises(SandboxEscapeError):
+            check_command_safety(
+                ["libreoffice", "-env:UserInstallation=file:///etc/lo_bad", "--headless", "sheet.xlsx"],
+                ws,
+            )
+
+        # 3. github_publish_pages protects sources/, commits uncommitted changes, pushes, and calls Pages API
+        proj = ws / "demo_site"
+        proj.mkdir()
+        (proj / "index.html").write_text("<h1>Hello</h1>", encoding="utf-8")
+        (proj / "sources").mkdir()
+        (proj / "sources" / "ref.pdf").write_bytes(b"%PDF-1.4\n")
+        (proj / ".git").mkdir()
+
+        calls = []
+
+        def _fake_gh_git(argv, cwd, timeout_s=30.0):
+            calls.append(list(argv))
+            cmd = " ".join(argv)
+            if cmd == "git config user.name":
+                return SimpleNamespace(returncode=0, stdout="Tester\n", stderr="")
+            if cmd == "git config user.email":
+                return SimpleNamespace(returncode=0, stdout="t@example.com\n", stderr="")
+            if cmd == "git rev-parse --verify HEAD":
+                return SimpleNamespace(returncode=0, stdout="abc123\n", stderr="")
+            if cmd == "git status --porcelain":
+                return SimpleNamespace(returncode=0, stdout=" M index.html\n", stderr="")
+            if cmd == "git rev-parse --abbrev-ref HEAD":
+                return SimpleNamespace(returncode=0, stdout="main\n", stderr="")
+            if cmd == "git rev-parse --verify origin/main":
+                return SimpleNamespace(returncode=1, stdout="", stderr="not found")
+            if "gh repo view" in cmd:
+                return SimpleNamespace(returncode=0, stdout="octocat/demo-site\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        monkeypatch.setattr(ght, "BASE_DIR", Path(td))
+        monkeypatch.setattr(ght, "_run_safe_gh_git", _fake_gh_git)
+
+        msg = ght.github_publish_pages(ToolContext(), "demo_site", branch="main")
+        assert "https://octocat.github.io/demo-site/" in msg
+        assert "sources/" in (proj / ".gitignore").read_text(encoding="utf-8")
+        assert any(c[:2] == ["git", "commit"] for c in calls)
+        assert any(c[:4] == ["git", "push", "-u", "origin"] for c in calls)
+        assert any(c[:3] == ["gh", "api", "-X"] and "pages" in " ".join(c) for c in calls)
+
+
+def test_open_local_file_sandbox_and_task_manager_prefix_matching(monkeypatch):
+    import subprocess
+    from core.task_manager import TaskManager
+    import tools.core_tools as ct
+    import config
+
+    # 1. TaskManager matches full slug against truncated 'Code: <name[:24]>'
+    tm = TaskManager()
+    assert tm._matches_query("Code: very_long_project_name_w", "t1", "very_long_project_name_website") is True
+    assert tm._matches_query("Code: very_long_project_name_w", "t1", "unrelated_task") is False
+
+    # 2. open_local_file opens valid workspace file via xdg-open and blocks escapes
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        (td_p / "workspace" / "proj").mkdir(parents=True)
+        (td_p / "knowledge").mkdir()
+        xl = td_p / "workspace" / "proj" / "report.xlsx"
+        xl.write_bytes(b"PK\x03\x04")
+
+        opened = []
+        monkeypatch.setattr(config, "BASE_DIR", td_p)
+        monkeypatch.setattr(subprocess, "Popen", lambda argv, **kw: opened.append(list(argv)))
+
+        out_ok = ct.open_local_file(ToolContext(), "proj/report.xlsx")
+        assert "Opened 'report.xlsx'" in out_ok
+        assert opened and opened[0][0] == "xdg-open" and opened[0][1].endswith("report.xlsx")
+
+        out_ws = ct.open_local_file(ToolContext(), "workspace")
+        assert "Opened 'workspace'" in out_ws
+
+        out_bad = ct.open_local_file(ToolContext(), "../.env")
+        assert "Refused" in out_bad
 

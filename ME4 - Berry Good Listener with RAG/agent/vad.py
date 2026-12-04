@@ -337,35 +337,31 @@ class LocalVADBargeInProcessor(FrameProcessor):
             self.onset_streak = 0
             self.preroll_buffer.clear()
 
-            if voice_dur >= 0.20:
-                t_eos = self.last_speech_ts
-                if self.benchmark:
-                    self.benchmark.record_user_speech_end(t_eos)
-                if self.hw_mgr:
-                    try:
-                        self.hw_mgr.on_thinking("Processing...")
-                    except Exception:
-                        pass
-                await self.push_frame(UserStoppedSpeakingFrame(), direction)
+            # Because UserStartedSpeakingFrame() was already emitted on speech onset, ALWAYS close
+            # the turn with UserStoppedSpeakingFrame() so crisp single-word replies ("Yes", "No",
+            # "Ok", ~100-190 ms) trigger Gemini Live inference immediately instead of hanging open.
+            t_eos = self.last_speech_ts
+            if self.benchmark and voice_dur >= 0.05:
+                self.benchmark.record_user_speech_end(t_eos)
+            if self.hw_mgr:
+                try:
+                    self.hw_mgr.on_thinking("Processing...")
+                except Exception:
+                    pass
+            await self.push_frame(UserStoppedSpeakingFrame(), direction)
 
-                async def _thinking_watchdog():
-                    await asyncio.sleep(4.5)
-                    is_playing = self.transport.is_playing if self.transport else False
-                    if not is_playing and self.hw_mgr:
-                        try:
-                            self.hw_mgr.on_idle()
-                        except Exception:
-                            pass
-
-                if self._watchdog_task and not self._watchdog_task.done():
-                    self._watchdog_task.cancel()
-                self._watchdog_task = asyncio.create_task(_thinking_watchdog())
-            else:
-                if self.hw_mgr:
+            async def _thinking_watchdog():
+                await asyncio.sleep(4.5)
+                is_playing = self.transport.is_playing if self.transport else False
+                if not is_playing and self.hw_mgr:
                     try:
                         self.hw_mgr.on_idle()
                     except Exception:
                         pass
+
+            if self._watchdog_task and not self._watchdog_task.done():
+                self._watchdog_task.cancel()
+            self._watchdog_task = asyncio.create_task(_thinking_watchdog())
             return
 
         await self.push_frame(frame, direction)

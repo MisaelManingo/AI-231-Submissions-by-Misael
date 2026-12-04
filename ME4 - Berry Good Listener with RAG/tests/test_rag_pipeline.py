@@ -206,3 +206,228 @@ def test_analyze_table_exact_math_and_citations():
     finally:
         sample_csv.unlink(missing_ok=True)
         sample_xlsx.unlink(missing_ok=True)
+
+
+def test_isolated_libreoffice_profile_and_vector_diagram_rasterization(monkeypatch):
+    import shutil
+    import subprocess
+    import pymupdf as fitz
+    from rag.preprocessor import convert_office_to_pdf, extract_pdf_images
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        # 1. Verify isolated UserInstallation flag is passed to headless LibreOffice
+        captured_cmds = []
+
+        def _fake_run(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            out_dir = Path(cmd[cmd.index("--outdir") + 1])
+            src = Path(cmd[-1])
+            (out_dir / f"{src.stem}.pdf").write_bytes(b"%PDF-1.4\n")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/libreoffice" if name == "libreoffice" else None)
+        monkeypatch.setattr(subprocess, "run", _fake_run)
+
+        fake_docx = td_p / "memo.docx"
+        fake_docx.write_bytes(b"PK\x03\x04")
+        pdf_out = convert_office_to_pdf(fake_docx, td_p / "cache")
+        assert pdf_out is not None and pdf_out.exists()
+        assert captured_cmds and any(a.startswith("-env:UserInstallation=file://") for a in captured_cmds[0])
+
+        # 2. Vector-only landscape diagram PDF (0 raster images, >=40 drawings) -> rasterized JPEG artifact
+        diag_pdf = td_p / "diagram.pdf"
+        doc = fitz.open()
+        page = doc.new_page(width=1000, height=700)
+        page.insert_text((40, 40), "Synthetic Architecture Diagram")
+        for i in range(48):
+            x = 40 + (i % 8) * 110
+            y = 80 + (i // 8) * 90
+            page.draw_rect(fitz.Rect(x, y, x + 90, y + 50), color=(0.1, 0.2, 0.6))
+        doc.save(str(diag_pdf))
+        doc.close()
+
+        arts = extract_pdf_images(diag_pdf, "diagram.pdf", td_p / "img_cache")
+        assert len(arts) == 1
+        assert arts[0].mime_type == "image/jpeg"
+        assert arts[0].metadata["source_file"] == "diagram.pdf"
+        assert arts[0].metadata["page_or_slide"] == 1
+        assert arts[0].metadata["is_extracted_image"] == "true"
+
+
+def test_xlsx_formula_recalc_detection_and_markdown_digest():
+    import openpyxl
+    from rag.preprocessor import preprocess_file, xlsx_needs_recalc
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        wb_path = td_p / "budget.xlsx"
+        wb = openpyxl.Workbook()
+        ws_sum = wb.active
+        ws_sum.title = "Summary"
+        ws_sum.append(["Metric", "Value"])
+        ws_sum.append(["Total Amount", "=SUM(Items!B2:B4)"])
+        ws_sum.append(["Item Count", "=COUNTA(Items!A2:A4)"])
+
+        ws_data = wb.create_sheet("Items")
+        ws_data.append(["Item", "Amount"])
+        ws_data.append(["Widget A", 10])
+        ws_data.append(["Widget B", 20])
+        ws_data.append(["Widget C", 30])
+        wb.save(wb_path)
+
+        # Fresh openpyxl formula workbook has None cached values -> needs recalc
+        assert xlsx_needs_recalc(wb_path) is True
+
+        arts = preprocess_file(wb_path, td_p / ".cache", extract_images=False)
+        assert len(arts) == 1
+        assert arts[0].mime_type == "text/markdown"
+        digest = arts[0].upload_path.read_text(encoding="utf-8")
+        assert "Workbook: budget.xlsx" in digest
+        assert "## Sheet: Summary" in digest
+        assert "## Sheet: Items" in digest
+        # If LibreOffice is installed, formula values are evaluated (60 and 3)
+        import shutil
+        if shutil.which("libreoffice"):
+            assert "60" in digest
+            assert "3" in digest
+
+
+def test_analyze_table_fuzzy_sheets_banner_search_top_n_and_join():
+    import openpyxl
+
+    kb = BASE_DIR / "knowledge"
+    kb.mkdir(exist_ok=True)
+    xl_a = kb / "_pytest_alpha_catalog.xlsx"
+    xl_b = kb / "_pytest_beta_catalog.xlsx"
+    try:
+        wb_a = openpyxl.Workbook()
+        ws_info = wb_a.active
+        ws_info.title = "Overview"
+        ws_info.append(["Alpha Store Report"])
+        ws_info.append(["Generated for automated test"])
+        ws_info.append(["SKU", "Product", "Category", "Price"])
+        ws_info.append(["A1", "Sparkling Water", "Drinks", 25.0])
+        ws_info.append(["A2", "Dark Chocolate", "Snacks", 95.5])
+        ws_info.append(["A3", "Green Tea", "Drinks", 40.0])
+
+        ws_kpi = wb_a.create_sheet("KPI")
+        ws_kpi.append(["Metric", "Total"])
+        ws_kpi.append(["Total Price", "=SUM(Overview!D4:D6)"])
+        wb_a.save(xl_a)
+
+        wb_b = openpyxl.Workbook()
+        ws_b = wb_b.active
+        ws_b.title = "Catalog"
+        ws_b.append(["Product", "RivalPrice"])
+        ws_b.append(["Sparkling Water", 27.0])
+        ws_b.append(["Green Tea", 38.0])
+        wb_b.save(xl_b)
+
+        ctx = ToolContext()
+
+        # 1. Fuzzy filename & sheets listing
+        out_sheets = analyze_table(ctx, "pytest alpha catalog", operation="sheets")
+        assert "Overview" in out_sheets and "KPI" in out_sheets
+
+        # 2. Banner-row header detection & top_n ranking
+        out_top = analyze_table(ctx, "_pytest_alpha_catalog.xlsx", operation="top_n", column="Price", sheet_name="overview")
+        assert "Dark Chocolate" in out_top and "95.5" in out_top
+
+        # 3. Case-insensitive substring search
+        out_search = analyze_table(ctx, "_pytest_alpha_catalog.xlsx", operation="search", filter_expr="sparkling", sheet_name="Overview")
+        assert "Matched 1 rows" in out_search and "Sparkling Water" in out_search
+
+        # 4. Groupby count & value_counts
+        out_gc = analyze_table(ctx, "_pytest_alpha_catalog.xlsx", operation="groupby_count", group_by="Category", sheet_name="Overview")
+        assert "'Drinks': 2" in out_gc
+
+        # 5. Cross-workbook join with explicit join_sheet_name
+        out_join = analyze_table(
+            ctx,
+            "_pytest_alpha_catalog.xlsx",
+            operation="join",
+            sheet_name="Overview",
+            join_filename="_pytest_beta_catalog.xlsx",
+            join_sheet_name="Catalog",
+            join_on="Product",
+            join_how="inner",
+        )
+        assert "2 rows" in out_join
+        assert "Sparkling Water" in out_join
+
+        # 6. Formula inspection & IPC Chat "Source" citation publishing for CSV/XLSX
+        published = []
+
+        class _FakeIPC:
+            def publish_event(self, ev_type, payload):
+                published.append((ev_type, payload))
+
+        ctx_ipc = ToolContext(ipc_server=_FakeIPC())
+        out_formulas = analyze_table(ctx_ipc, "_pytest_alpha_catalog.xlsx", operation="formulas", sheet_name="KPI")
+        assert "=SUM(Overview!D4:D6)" in out_formulas
+        assert any(
+            ev == "citations" and p["citations"][0]["source"] == "_pytest_alpha_catalog.xlsx"
+            for ev, p in published
+        )
+
+        # 7. Compact sheet summary returns ALL key-value rows + inline formula tag (not truncated at 3)
+        out_kpi = analyze_table(ctx_ipc, "_pytest_alpha_catalog.xlsx", operation="summary", sheet_name="KPI")
+        assert "Total Price" in out_kpi
+        assert "[=SUM(Overview!D4:D6)]" in out_kpi
+    finally:
+        xl_a.unlink(missing_ok=True)
+        xl_b.unlink(missing_ok=True)
+
+
+def test_rag_hybrid_local_exact_fallback_and_multi_hop_snippets():
+    with tempfile.TemporaryDirectory() as td:
+        kb = Path(td) / "knowledge"
+        kb.mkdir()
+        directory = kb / "store_directory.txt"
+        entries = []
+        for i in range(1, 51):
+            entries.append(
+                f"{i:03d} · Sample Mart Branch {i} [BR-{1000+i}]\n"
+                f"Address: {i}00 Main St., District {i}\n"
+                f"Contacts: Phone (02) 800-{1000+i}\n"
+            )
+        entries[24] = (
+            "025 · Sample Mart Harbor Park [BR-9925]\n"
+            "Address: 123 Pine St., North District\n"
+            "Contacts: Phone (02) 555-0199 · Mobile +63 917 555 0199\n"
+        )
+        directory.write_text("\n".join(entries), encoding="utf-8")
+
+        fake = _FakeFileSearchClient()
+        # Simulate File Search missing the needle on call 1, then answering accurately on local grounded fallback
+        call_prompts = []
+
+        class _HybridModels:
+            def generate_content(self, *, model, contents, config):
+                call_prompts.append(str(contents))
+                if getattr(config, "tools", None):
+                    # File Search call claims not found
+                    gm = SimpleNamespace(grounding_chunks=[])
+                    return SimpleNamespace(
+                        text="The exact entry Harbor Park was not found in the reference documents.",
+                        candidates=[SimpleNamespace(grounding_metadata=gm)],
+                        usage_metadata=None,
+                    )
+                # Direct local-excerpt fallback receives the verbatim Harbor Park block
+                assert "123 Pine St." in str(contents)
+                return SimpleNamespace(
+                    text="Sample Mart Harbor Park [BR-9925] is at 123 Pine St., Phone (02) 555-0199.",
+                    candidates=[SimpleNamespace(grounding_metadata=None)],
+                    usage_metadata=None,
+                )
+
+        fake.models = _HybridModels()
+        indexer = RAGIndexer(knowledge_dir=kb, api_key="mock", client_override=fake)
+        indexer.sync_now()
+
+        res = indexer.query("Where is Sample Mart Harbor Park located and their contacts?")
+        assert res.found is True
+        assert "123 Pine St." in res.answer
+        assert len(call_prompts) == 2  # File Search + automatic local-excerpt verification fallback
+        assert res.citations and res.citations[0]["source"] == "store_directory.txt"

@@ -39,7 +39,8 @@ def test_sandbox_blocks_traversal_absolute_and_symlinks():
 
         sb = WorkspaceSandbox(ws)
 
-        # 1. Valid file read/write inside workspace works
+        # 1. Valid file read/write inside workspace works (including '.' root listing)
+        assert sb.resolve_path(".") == sb.root
         sb.write_file("proj/hello.py", "print('hi')\n")
         assert "print('hi')" in sb.read_file("proj/hello.py")
 

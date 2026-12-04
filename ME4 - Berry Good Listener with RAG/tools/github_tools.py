@@ -124,15 +124,28 @@ def github_create_repo(ctx: ToolContext, project_dir: str, repo_name: str, priva
         _run_safe_gh_git(["git", "init", "-b", "main"], target)
     _ensure_git_identity(target)
     vis = "--private" if private else "--public"
-    res = _run_safe_gh_git(["gh", "repo", "create", repo_name.strip(), vis, "--source=.", "--remote=origin"], target)
+    clean_name = repo_name.strip()
+    res = _run_safe_gh_git(["gh", "repo", "create", clean_name, vis, "--source=.", "--remote=origin"], target)
     out = scrub_secrets((res.stdout or "") + " " + (res.stderr or "")).strip()
-    if res.returncode != 0 and "already exists" not in out.lower():
+    already_exists = "already exists" in out.lower()
+    if res.returncode != 0 and not already_exists:
         return f"GitHub create repo failed: {out[:240]}"
     url_match = re.search(r"https://github\.com/[^\s]+", out)
-    url = url_match.group(0) if url_match else f"https://github.com/MisaelManingo/{repo_name.strip()}"
-    _LAST_GITHUB_STATUS["repo"] = repo_name.strip()
-    _publish_link(ctx, "GitHub Repository", repo_name.strip(), url)
-    return f"Created GitHub repo '{repo_name}' ({url})."
+    url = url_match.group(0) if url_match else ""
+    if already_exists:
+        # Ensure `origin` remote points to the existing GitHub repo if freshly initialized
+        rem_chk = _run_safe_gh_git(["git", "remote", "get-url", "origin"], target)
+        if rem_chk.returncode != 0:
+            v_res = _run_safe_gh_git(["gh", "repo", "view", clean_name, "--json", "url", "-q", ".url"], target)
+            found_url = scrub_secrets(v_res.stdout.strip()) if v_res.returncode == 0 else ""
+            if found_url:
+                url = found_url
+                _run_safe_gh_git(["git", "remote", "add", "origin", f"{found_url}.git"], target)
+    if not url:
+        url = f"https://github.com/MisaelManingo/{clean_name}"
+    _LAST_GITHUB_STATUS["repo"] = clean_name
+    _publish_link(ctx, "GitHub Repository", clean_name, url)
+    return f"Created GitHub repo '{clean_name}' ({url})."
 
 
 @register_tool(
@@ -203,14 +216,43 @@ def github_publish_pages(ctx: ToolContext, project_dir: str, branch: str = "main
     sb = WorkspaceSandbox(BASE_DIR / "workspace")
     target = sb.resolve_path(project_dir, must_exist=True)
     br = branch.strip() or "main"
+    if not (target / ".git").exists():
+        _run_safe_gh_git(["git", "init", "-b", br], target)
     _ensure_git_identity(target)
 
-    # Ensure at least one commit is pushed so Pages has a branch to build from
+    # Defense-in-depth: never commit read-only staged reference docs when publishing Pages
+    if (target / "sources").is_dir():
+        gi = target / ".gitignore"
+        existing_gi = gi.read_text(encoding="utf-8", errors="ignore").splitlines() if gi.exists() else []
+        if "sources/" not in existing_gi:
+            existing_gi.extend(["sources/", ".lo_prof*/"])
+            gi.write_text("\n".join(existing_gi) + "\n", encoding="utf-8")
+
+    # Ensure local changes are committed and pushed so Pages always has an up-to-date branch
     has_commits = _run_safe_gh_git(["git", "rev-parse", "--verify", "HEAD"], target).returncode == 0
-    if not has_commits:
+    dirty = bool(_run_safe_gh_git(["git", "status", "--porcelain"], target).stdout.strip())
+    if (not has_commits) or dirty:
         _run_safe_gh_git(["git", "add", "-A"], target)
-        _run_safe_gh_git(["git", "commit", "-m", "Initial GitHub Pages site"], target)
-        _run_safe_gh_git(["git", "push", "-u", "origin", br], target)
+        c_res = _run_safe_gh_git(["git", "commit", "-m", "Update GitHub Pages site"], target)
+        if c_res.returncode != 0 and "nothing to commit" not in (c_res.stdout + c_res.stderr).lower():
+            err = scrub_secrets((c_res.stdout or "") + " " + (c_res.stderr or "")).strip()
+            return f"Git commit before Pages publish failed: {err[:240]}"
+
+    cur_br = _run_safe_gh_git(["git", "rev-parse", "--abbrev-ref", "HEAD"], target).stdout.strip()
+    if cur_br and cur_br != br and cur_br != "HEAD":
+        _run_safe_gh_git(["git", "branch", "-M", br], target)
+
+    # Push if remote branch is missing or behind local HEAD
+    remote_ref = _run_safe_gh_git(["git", "rev-parse", "--verify", f"origin/{br}"], target)
+    ahead_cnt = "1"
+    if remote_ref.returncode == 0:
+        ahead_res = _run_safe_gh_git(["git", "rev-list", "--count", f"origin/{br}..HEAD"], target)
+        ahead_cnt = ahead_res.stdout.strip() if ahead_res.returncode == 0 else "1"
+    if remote_ref.returncode != 0 or ahead_cnt != "0":
+        p_res = _run_safe_gh_git(["git", "push", "-u", "origin", br], target)
+        if p_res.returncode != 0:
+            err = scrub_secrets((p_res.stdout or "") + " " + (p_res.stderr or "")).strip()
+            return f"Git push before Pages publish failed: {err[:240]}"
 
     nwo_res = _run_safe_gh_git(["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"], target)
     if nwo_res.returncode != 0 or "/" not in nwo_res.stdout:
@@ -218,7 +260,7 @@ def github_publish_pages(ctx: ToolContext, project_dir: str, branch: str = "main
     nwo = nwo_res.stdout.strip()
     owner, repo = nwo.split("/", 1)
     # POST to enable Pages (HTTP 409 means already enabled, which is fine)
-    _run_safe_gh_git(
+    pages_res = _run_safe_gh_git(
         [
             "gh",
             "api",
@@ -232,6 +274,11 @@ def github_publish_pages(ctx: ToolContext, project_dir: str, branch: str = "main
         ],
         target,
     )
+    pages_out = scrub_secrets((pages_res.stdout or "") + " " + (pages_res.stderr or "")).strip()
+    if pages_res.returncode != 0 and not any(
+        ok_tok in pages_out.lower() for ok_tok in ("409", "already exists", "already enabled")
+    ):
+        return f"GitHub Pages API error for {nwo}: {pages_out[:240]}"
     pages_url = f"https://{owner.lower()}.github.io/{repo}/"
     _LAST_GITHUB_STATUS["pages_url"] = pages_url
     _publish_link(ctx, "GitHub Pages Site", pages_url, pages_url)

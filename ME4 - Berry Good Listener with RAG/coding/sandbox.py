@@ -19,6 +19,7 @@ import os
 import re
 import resource
 import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -56,6 +57,7 @@ ALLOWED_EXECUTABLES = frozenset({
     "touch",
     "echo",
     "pwd",
+    "libreoffice",
 })
 
 # Hard-blocked executables (denylist defense-in-depth)
@@ -211,6 +213,27 @@ def check_command_safety(argv: list[str], workspace_root: Path) -> None:
         if "rebase" in low_args:
             raise DangerousCommandError("git rebase (history rewrite) is blocked.")
 
+    # Extra guard on `libreoffice`: require --headless and keep any UserInstallation profile in workspace or /tmp
+    if exe_base == "libreoffice":
+        low_args = [str(a).lower() for a in argv[1:]]
+        if "--headless" not in low_args:
+            raise DangerousCommandError("libreoffice must run with --headless inside sandbox.")
+        for a in argv[1:]:
+            s_a = str(a)
+            if s_a.startswith("-env:UserInstallation="):
+                uri = s_a.split("=", 1)[1]
+                p_str = uri[len("file://") :] if uri.startswith("file://") else uri
+                real_p = Path(os.path.realpath(os.path.expanduser(p_str)))
+                in_ws = False
+                try:
+                    real_p.relative_to(ws)
+                    in_ws = True
+                except ValueError:
+                    pass
+                in_tmp = str(real_p).startswith("/tmp/") or str(real_p) == "/tmp"
+                if not (in_ws or in_tmp):
+                    raise SandboxEscapeError(f"LibreOffice profile path escapes workspace/tmp: {a}")
+
     # Extra guard on `python` / `python3`: block inline secret/env exfil patterns
     if exe_base in ("python", "python3") and any(
         bad in joined.lower() for bad in ("/etc/shadow", ".ssh", "os.environ", "shutil.rmtree('/")
@@ -227,7 +250,7 @@ class WorkspaceSandbox:
 
     def resolve_path(self, rel_path: str, *, must_exist: bool = False) -> Path:
         raw = (rel_path or "").strip()
-        if not raw:
+        if not raw or raw in (".", "./"):
             return self.root
         if _is_sensitive_arg(raw):
             raise SandboxEscapeError(f"Access to sensitive file blocked: {raw}")
@@ -319,11 +342,15 @@ class WorkspaceSandbox:
             if k not in SCRUBBED_ENV_KEYS and not any(tok in k.upper() for tok in ("API_KEY", "SECRET", "TOKEN"))
         }
         clean_env["HOME"] = str(self.root)
+        venv_bin = str(Path(sys.executable).resolve().parent)
+        cur_path = clean_env.get("PATH", "")
+        if venv_bin and venv_bin not in cur_path.split(":"):
+            clean_env["PATH"] = f"{venv_bin}:{cur_path}" if cur_path else venv_bin
 
         def _apply_limits():
             cpu_lim = max(5, int(timeout_s) + 2)
             resource.setrlimit(resource.RLIMIT_CPU, (cpu_lim, cpu_lim))
-            resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))
 
         proc = subprocess.run(
             argv,

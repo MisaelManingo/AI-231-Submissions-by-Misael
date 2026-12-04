@@ -83,8 +83,10 @@ def build_system_instruction(
         "say so clearly before falling back to web search, and distinguish document facts from web facts. "
         "Do NOT speak filler phrases like 'Let me check', 'On it', or 'Sandali lang' before calling a tool — "
         "invoke the tool immediately (the system plays a waiting cue automatically) and deliver the answer once the tool returns. "
-        "Whenever the user asks to create, build, or update a website, webpage, or code project, always delegate it "
-        "to a background coding job rather than writing raw HTML or code yourself."
+        "Whenever the user asks to create, build, or update a website, webpage, spreadsheet edit, or code project, "
+        "always delegate it to a background coding job rather than writing raw HTML or code yourself. "
+        "When that task relies on reference documents from the knowledge base, pass the relevant filenames as "
+        "source files so the coding job works directly from verified read-only copies instead of guessing."
     )
 
     if redundancy_confirmation:

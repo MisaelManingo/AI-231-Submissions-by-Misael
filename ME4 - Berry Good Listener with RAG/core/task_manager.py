@@ -212,6 +212,17 @@ class TaskManager:
                 print(f"⚠️ [ANNOUNCE ERROR]: {exc}", flush=True)
                 await asyncio.sleep(0.5)
 
+    @staticmethod
+    def _matches_query(task_name: str, task_id: str, q: str) -> bool:
+        if not q:
+            return True
+        tl = (task_name or "").lower()
+        if q == (task_id or "").lower() or q in tl:
+            return True
+        # Handle truncated task names (e.g. 'Code: long_project_name_websit' vs 'long_project_name_website')
+        bare = tl.removeprefix("code:").strip()
+        return len(bare) >= 5 and (bare in q or q.startswith(bare))
+
     def cancel(self, task_id_or_name: str = "") -> str:
         """Cancels a matching running task (or the most recent running task if empty)."""
         q = (task_id_or_name or "").strip().lower()
@@ -224,7 +235,7 @@ class TaskManager:
                 target = running[-1]
             else:
                 for t in reversed(running):
-                    if t.id.lower() == q or q in t.name.lower():
+                    if self._matches_query(t.name, t.id, q):
                         target = t
                         break
             if target is None:
@@ -252,7 +263,7 @@ class TaskManager:
         tasks = self.list_tasks()
         if not tasks:
             return "There are no background tasks yet."
-        matched = [t for t in tasks if (not q or q in t["name"].lower())]
+        matched = [t for t in tasks if self._matches_query(t["name"], t["id"], q)]
         if not matched:
             return f"No task found matching '{query}'."
         lines = []

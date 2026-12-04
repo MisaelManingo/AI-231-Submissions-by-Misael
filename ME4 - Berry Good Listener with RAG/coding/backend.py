@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -227,7 +228,7 @@ class GeminiCodingBackend(CodingBackend):
             )
         ]
 
-    def _exec_tool(self, name: str, args: dict, files_written: list[str]) -> str:
+    def _exec_tool(self, name: str, args: dict, files_written: list[str], default_cwd: str = "") -> str:
         try:
             if name == "read_file":
                 return self.sandbox.read_file(args.get("path", ""))
@@ -242,7 +243,8 @@ class GeminiCodingBackend(CodingBackend):
             if name == "search_files":
                 return "\n".join(self.sandbox.search_files(args.get("pattern", ""), args.get("path", ""))) or "(no matches)"
             if name == "run_command":
-                res = self.sandbox.run_command(list(args.get("argv") or []), cwd_rel=args.get("cwd", ""))
+                cwd_arg = (args.get("cwd") or "").strip() or default_cwd
+                res = self.sandbox.run_command(list(args.get("argv") or []), cwd_rel=cwd_arg)
                 return json.dumps(res)
             return f"Unknown tool: {name}"
         except Exception as exc:
@@ -267,15 +269,17 @@ class GeminiCodingBackend(CodingBackend):
         effort = s.effort_level if s else "MEDIUM"
         token_budget = int(getattr(s, "coding_max_tokens", self.max_total_tokens) or self.max_total_tokens) if s else self.max_total_tokens
 
-        client = genai.Client(api_key=self.api_key)
+        client = genai.Client(api_key=self.api_key, http_options=types.HttpOptions(timeout=60_000))
         tools = self._build_declarations()
         sys_inst = (
             f"You are Berry's local software engineer on Raspberry Pi 5. "
-            f"Put all project files inside relative folder '{slug}/'. "
-            f"For websites: build a rich, polished, visually engaging, responsive single-page index.html "
-            f"(with embedded CSS/JS, well-structured sections, cards/timelines/filters — substantial and thorough, "
-            f"not a tiny 2-paragraph stub, yet lean enough to finish cleanly in one file unless the user explicitly "
-            f"asks for multiple separate pages). Always include the footer 'Created by Berry Good Listener on Raspberry Pi 5'. "
+            f"Put all project files inside relative folder '{slug}/' (run_command defaults cwd to '{slug}/'). "
+            f"If '{slug}/sources/' exists, treat it as READ-ONLY reference material from the user's knowledge base "
+            f"(never modify files inside sources/; write any updated spreadsheet/document at '{slug}/<filename>'). "
+            f"For websites: build a clean, polished, visually engaging, responsive single-page index.html "
+            f"(embedded CSS/JS, well-structured sections/cards/filters, concise ~15-35 KB and under ~700 lines so it "
+            f"completes quickly and cleanly — never bloat into a 100+ KB file). Always include the footer "
+            f"'Created by Berry Good Listener on Raspberry Pi 5'. "
             f"Write complete, clean, working code with no placeholders, then verify syntax/tests with run_command. "
             f"End with a concise 1-2 sentence plain-text summary (read aloud)."
         )
@@ -343,7 +347,7 @@ class GeminiCodingBackend(CodingBackend):
             for fc in fcalls:
                 if on_step:
                     on_step(f"{fc.name} ({step})")
-                out = self._exec_tool(fc.name, dict(fc.args or {}), files_written)
+                out = self._exec_tool(fc.name, dict(fc.args or {}), files_written, default_cwd=slug)
                 resp_parts.append(
                     types.Part(function_response=types.FunctionResponse(name=fc.name, response={"result": out}))
                 )
@@ -407,8 +411,10 @@ class AgyCLICodingBackend(CodingBackend):
         dbus_sock = Path(f"/run/user/{os.getuid()}/bus")
         if "DBUS_SESSION_BUS_ADDRESS" not in env and dbus_sock.exists():
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={dbus_sock}"
-        # Ensure agy binary directories are in PATH
+        # Ensure active Python venv (openpyxl, pandas, pymupdf) and agy binary dirs are first in PATH
+        venv_bin = str(Path(sys.executable).resolve().parent)
         extra_paths = [
+            venv_bin,
             str(Path.home() / ".gemini" / "bin"),
             str(Path.home() / ".gemini" / "antigravity" / "bin"),
             str(Path.home() / ".local" / "bin"),
@@ -423,7 +429,7 @@ class AgyCLICodingBackend(CodingBackend):
         if not project_dir.exists():
             return snap
         for p in project_dir.rglob("*"):
-            if ".git" in p.parts:
+            if any(part == ".git" or part.startswith(".lo_prof") for part in p.parts):
                 continue
             if p.is_file():
                 try:
@@ -453,9 +459,11 @@ class AgyCLICodingBackend(CodingBackend):
         cancel_event: Optional[threading.Event],
         on_step: Optional[Callable[[str], None]],
     ) -> CodingResult:
-        print(f"↪️  [AGY CLI]: {reason}; falling back to GeminiCodingBackend.", flush=True)
+        s = self.settings_mgr.current if self.settings_mgr else None
+        fb_model = s.coding_model if s else "gemini-3.8-flash"
+        print(f"↪️  [AGY CLI]: {reason}; falling back to GeminiCodingBackend ({fb_model}).", flush=True)
         if on_step:
-            on_step("Fallback -> gemini-3.8-flash")
+            on_step(f"Fallback -> {fb_model}")
         return self.fallback.run_task(
             task_name=task_name,
             instructions=instructions,
@@ -487,6 +495,7 @@ class AgyCLICodingBackend(CodingBackend):
         effort = s.effort_level if s else "MEDIUM"
         agy_model = resolve_agy_model(agy_base_model, effort)
 
+        py_exe = str(Path(sys.executable).resolve())
         scoped_prompt = (
             f"You are Berry's sandboxed software engineer working strictly inside the current directory ({project_dir}).\n"
             "STRICT SAFETY & TOOL RULES:\n"
@@ -494,13 +503,15 @@ class AgyCLICodingBackend(CodingBackend):
             "- NEVER read or modify parent folders, .env, ~/.ssh, /etc, or any file outside this folder.\n"
             "- NEVER run sudo, rm -rf /, curl|sh, git push --force, or gh repo delete.\n"
             "- Do NOT push to GitHub yourself (Berry's dedicated GitHub tools handle commits/pushes after user confirmation).\n"
-            "- IMPORTANT: Use ONLY file tools (list_dir, view_file, write_to_file, replace_file_content) to inspect "
-            "and create/edit files. Do NOT call run_command (not even ls) unless strictly needed to run a test script, "
-            "because headless mode auto-denies unapproved shell commands.\n"
-            "- For websites: create a rich, polished, visually engaging, responsive single-page index.html "
-            "(with embedded CSS/JS, well-structured sections, interactive filters/cards/timelines — substantial and "
-            "informative, NOT a tiny 2-paragraph stub, yet lean enough to build cleanly in one file unless the user "
-            "explicitly asks for multiple separate HTML pages).\n"
+            f"- IMPORTANT: Use file tools (list_dir, view_file, write_to_file, replace_file_content) for reading/writing "
+            f"text, HTML, and source code. When running Python scripts that need openpyxl, pandas, or pymupdf, invoke "
+            f"`{py_exe}` directly (system /usr/bin/python3 does not have those libraries).\n"
+            "- If a `sources/` subfolder exists in this project directory, treat it as READ-ONLY reference material extracted "
+            "from the user's knowledge base. Read `sources/` for accurate facts/tables/schemas; NEVER modify files inside `sources/` "
+            "(write any new or updated output files to the project root instead).\n"
+            "- For websites: create a clean, polished, visually engaging, responsive single-page index.html "
+            "(embedded CSS/JS, well-structured sections, interactive filters/cards — substantial and informative, "
+            "concise ~15-35 KB / under ~700 lines so it finishes rapidly without bloating to 100+ KB).\n"
             "- For any webpage footer, display 'Created by Berry Good Listener on Raspberry Pi 5'.\n"
             "- Write clean, complete, working code to disk before finishing.\n"
             "- End with a concise 2-3 sentence plain-text summary (no code blocks) suitable to be read aloud.\n\n"
@@ -508,25 +519,27 @@ class AgyCLICodingBackend(CodingBackend):
             f"Instructions:\n{instructions}"
         )
 
-        # Session-only permission policy: allow safe read/test commands inside --sandbox while denying dangerous ops.
+        # Session-only permission policy: allow safe read/test/spreadsheet commands inside --sandbox while denying dangerous ops.
         session_settings = json.dumps(
             {
                 "permissions": {
                     "allow": [
-                        "command(ls*)",
-                        "command(python3*)",
-                        "command(pytest*)",
-                        "command(node*)",
-                        "command(git status*)",
-                        "command(git diff*)",
+                        "Bash(ls:*)",
+                        "Bash(python3:*)",
+                        f"Bash({py_exe}:*)",
+                        "Bash(pytest:*)",
+                        "Bash(node:*)",
+                        "Bash(libreoffice:*)",
+                        "Bash(git status:*)",
+                        "Bash(git diff:*)",
                     ],
                     "deny": [
-                        "command(sudo*)",
-                        "command(rm -rf /*)",
-                        "command(curl*)",
-                        "command(wget*)",
-                        "command(git push*)",
-                        "command(gh repo delete*)",
+                        "Bash(sudo:*)",
+                        "Bash(rm -rf /*)",
+                        "Bash(curl:*)",
+                        "Bash(wget:*)",
+                        "Bash(git push:*)",
+                        "Bash(gh repo delete:*)",
                     ],
                 }
             }
@@ -537,7 +550,7 @@ class AgyCLICodingBackend(CodingBackend):
             "-p",
             scoped_prompt,
             "--mode",
-            "accept-edits",
+            "auto",
             "--sandbox",
             "--disable-slash-commands",
             "--output-format",

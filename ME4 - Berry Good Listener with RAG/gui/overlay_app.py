@@ -1108,6 +1108,18 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         title_box.addWidget(self.title_lbl)
         title_box.addWidget(self.status_lbl)
         hdr_top.addLayout(title_box, 1)
+
+        dir_icon = self.style().standardIcon(QtWidgets.QStyle.SP_DirOpenIcon)
+        self.btn_open_ws = QtWidgets.QPushButton("Workspace")
+        self.btn_open_ws.setIcon(dir_icon)
+        self.btn_open_ws.setToolTip("Open Berry's workspace/ folder")
+        self.btn_open_ws.clicked.connect(lambda: self._open_folder(BASE_DIR / "workspace"))
+        self.btn_open_kb = QtWidgets.QPushButton("Knowledge")
+        self.btn_open_kb.setIcon(dir_icon)
+        self.btn_open_kb.setToolTip("Open Berry's knowledge/ folder")
+        self.btn_open_kb.clicked.connect(lambda: self._open_folder(BASE_DIR / "knowledge"))
+        hdr_top.addWidget(self.btn_open_ws)
+        hdr_top.addWidget(self.btn_open_kb)
         root.addLayout(hdr_top)
 
         hdr_btns = QtWidgets.QHBoxLayout()
@@ -1143,6 +1155,7 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         self.tabs.addTab(self._build_history_tab(), "History")
         self.tabs.addTab(self._build_tasks_tab(), "Tasks")
         self.tabs.addTab(self._build_about_tab(), "About")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.tabs, 1)
 
         # Footer telemetry bar
@@ -1263,9 +1276,17 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         lay = QtWidgets.QVBoxLayout(w)
         self.task_list = QtWidgets.QListWidget()
         lay.addWidget(self.task_list, 1)
+        t_btns = QtWidgets.QHBoxLayout()
+        btn_open_ws = QtWidgets.QPushButton("Open Workspace")
+        btn_open_ws.setIcon(self.style().standardIcon(QtWidgets.QStyle.SP_DirOpenIcon))
+        btn_open_ws.setToolTip("Open workspace/ folder in file manager")
+        btn_open_ws.clicked.connect(lambda: self._open_folder(BASE_DIR / "workspace"))
         btn_cancel = QtWidgets.QPushButton("Cancel Selected Task")
         btn_cancel.clicked.connect(self._cancel_selected_task)
-        lay.addWidget(btn_cancel)
+        t_btns.addWidget(btn_open_ws)
+        t_btns.addStretch(1)
+        t_btns.addWidget(btn_cancel)
+        lay.addLayout(t_btns)
         return w
 
     def _build_knowledge_tab(self) -> QtWidgets.QWidget:
@@ -1289,10 +1310,15 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         b_ref = QtWidgets.QPushButton("↻")
         b_ref.setToolTip("Refresh document list")
         b_ref.clicked.connect(self.refresh_knowledge)
+        b_open_kb = QtWidgets.QPushButton("Folder")
+        b_open_kb.setIcon(self.style().standardIcon(QtWidgets.QStyle.SP_DirOpenIcon))
+        b_open_kb.setToolTip("Open knowledge/ folder in file manager")
+        b_open_kb.clicked.connect(lambda: self._open_folder(BASE_DIR / "knowledge"))
         btns.addWidget(b_files)
         btns.addWidget(b_zip)
         btns.addWidget(self.btn_index_now)
         btns.addStretch(1)
+        btns.addWidget(b_open_kb)
         btns.addWidget(b_ref)
         lay.addLayout(btns)
 
@@ -1682,14 +1708,54 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
             for c in citations[:5]:
                 src = str(c.get("source", "document"))
                 pg = c.get("page")
-                pg_str = f" (p.{pg})" if pg else ""
+                if pg is not None and str(pg).strip():
+                    pg_s = str(pg).strip()
+                    pg_str = f" (p.{pg_s})" if pg_s.isdigit() else f" ({pg_s})"
+                else:
+                    pg_str = ""
                 snip = str(c.get("snippet", ""))[:130]
                 chat_items.append(f"• <b>{html.escape(src)}{html.escape(pg_str)}</b>: {html.escape(snip)}")
             return (
                 f'<div style="background:{t["surface"]}; color:{t["text"]}; padding:6px; margin:4px 0; border-radius:6px;">'
-                f'<b>📚 RAG Citations:</b><br>' + "<br>".join(chat_items) + "</div>"
+                f'<b>📚 Sources:</b><br>' + "<br>".join(chat_items) + "</div>"
             )
         return ""
+
+    def _open_folder(self, folder: Path):
+        """Opens workspace/ or knowledge/ in the Raspberry Pi desktop file manager."""
+        try:
+            p = Path(folder)
+            p.mkdir(parents=True, exist_ok=True)
+            ok = QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(p.resolve())))
+            if not ok:
+                env = os.environ.copy()
+                env.setdefault("DISPLAY", ":0")
+                subprocess.Popen(
+                    ["xdg-open", str(p.resolve())],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                )
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Could Not Open Folder", str(exc))
+
+    def clear_chat(self, fresh_session: bool = True):
+        """Clears the live Chat tab and citation/preview widgets when starting a fresh Berry session."""
+        self._chat_entries.clear()
+        self._pending_ignore_until = 0.0
+        self.citation_box.clear()
+        self.citation_box.hide()
+        self.img_preview.clear()
+        self.img_preview.hide()
+        self.chat_spec.hide()
+        t = self._theme
+        if fresh_session:
+            self.chat_view.setHtml(
+                f'<p style="color:{t["muted"]};"><b>New Session Started.</b> Previous transcripts remain saved in the <b>History</b> tab.</p>'
+            )
+        else:
+            self._rerender_chat()
 
     def _rerender_chat(self):
         t = self._theme
@@ -1700,7 +1766,22 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         )
         body = "".join(self._render_chat_entry_html(e) for e in self._chat_entries)
         self.chat_view.setHtml(intro + body)
-        self.chat_view.verticalScrollBar().setValue(self.chat_view.verticalScrollBar().maximum())
+        self._scroll_chat_to_bottom()
+
+    def _scroll_chat_to_bottom(self):
+        """Auto-scrolls the Chat view to the latest message (both immediately and after Qt layout)."""
+        sb = self.chat_view.verticalScrollBar()
+        sb.setValue(sb.maximum())
+        QtCore.QTimer.singleShot(0, lambda: sb.setValue(sb.maximum()))
+
+    def _on_tab_changed(self, idx: int):
+        if idx == 0:
+            self._scroll_chat_to_bottom()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if hasattr(self, "chat_view"):
+            self._scroll_chat_to_bottom()
 
     def _on_coding_tokens_changed(self, _val: int):
         if not self.s_coding_tokens.isSliderDown():
@@ -1792,6 +1873,7 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         entry = (kind, who, text)
         self._chat_entries.append(entry)
         self.chat_view.append(self._render_chat_entry_html(entry))
+        self._scroll_chat_to_bottom()
 
     def mark_last_user_chat_ignored(self):
         """Marks the most recent user message in the Chat tab as explicitly ignored (italic + strikethrough)."""
@@ -1812,6 +1894,7 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         entry = ("links", heading, list(links))
         self._chat_entries.append(entry)
         self.chat_view.append(self._render_chat_entry_html(entry))
+        self._scroll_chat_to_bottom()
 
     def show_citations(self, citations: list[dict]):
         if not citations:
@@ -1820,14 +1903,19 @@ class ExpandedPanelWindow(QtWidgets.QWidget):
         for c in citations[:5]:
             src = str(c.get("source", "document"))
             pg = c.get("page")
-            pg_str = f" (p.{pg})" if pg else ""
+            if pg is not None and str(pg).strip():
+                pg_s = str(pg).strip()
+                pg_str = f" (p.{pg_s})" if pg_s.isdigit() else f" ({pg_s})"
+            else:
+                pg_str = ""
             snip = str(c.get("snippet", ""))[:130]
             lines.append(f"• {src}{pg_str}: {snip}")
-        self.citation_box.setText("RAG Sources:\n" + "\n".join(lines))
+        self.citation_box.setText("Sources:\n" + "\n".join(lines))
         self.citation_box.show()
         entry = ("citations", list(citations))
         self._chat_entries.append(entry)
         self.chat_view.append(self._render_chat_entry_html(entry))
+        self._scroll_chat_to_bottom()
 
     def show_image(self, path: str):
         p = Path(path)
@@ -2170,6 +2258,9 @@ class BerryOverlayController(QtCore.QObject):
         )
         self.dock.agent_running = True
         self.dock.state = "thinking"
+        self.user_bubble.clear_for_new_turn()
+        self.panel.clear_chat(fresh_session=True)
+        self.panel.cost_lbl.setText("Session: 0 tok | $0.0000")
         self.panel.set_agent_running_ui(True, state="starting…", power_state="active")
         self.panel.append_chat("berry", "Starting Berry Good Listener w/ RAG…")
         self.berry_bubble.set_text("Starting Berry Good Listener w/ RAG…", label="Berry", hold_s=6.0)

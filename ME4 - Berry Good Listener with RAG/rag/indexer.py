@@ -32,13 +32,25 @@ from core.retry import call_with_retry
 from .preprocessor import (
     ALL_SUPPORTED_EXTS,
     PreparedArtifact,
+    extract_plain_text_for_coding,
     preprocess_file,
+    render_xlsx_markdown_digest,
     safe_extract_zip,
     sha256_file,
 )
 
 
 EMBEDDING_MODEL = "models/gemini-embedding-2"
+_LOCAL_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "what", "where", "when",
+    "which", "who", "how", "are", "was", "were", "does", "did", "can", "could",
+    "would", "should", "have", "has", "had", "about", "into", "your", "our", "their",
+    "they", "them", "there", "here", "please", "tell", "give", "show", "find", "list",
+    "check", "according", "document", "documents", "file", "files", "pdf", "docx",
+    "xlsx", "sheet", "tab", "need", "take", "before", "after", "all", "any", "exact",
+    "exactly", "located", "location", "details", "info", "information", "per",
+})
+_MULTI_HOP_HINTS = ("chain", "prerequisite", "prereq", "full", "sequence", "path", "all ", "trace", "roadmap", "outline", "requirements")
 
 
 @dataclass
@@ -118,7 +130,13 @@ class RAGIndexer:
     def _get_client(self):
         if self._client is None:
             from google import genai
-            self._client = genai.Client(api_key=self.api_key)
+            from google.genai import types
+
+            timeout_ms = int(os.getenv("ME4_RAG_TIMEOUT_MS", "30000"))
+            self._client = genai.Client(
+                api_key=self.api_key,
+                http_options=types.HttpOptions(timeout=timeout_ms),
+            )
         return self._client
 
     def _load_manifest(self) -> None:
@@ -539,6 +557,236 @@ class RAGIndexer:
             return norm_map[matches[0]]
         return None
 
+    def _get_cached_plain_text(self, rel_key: str) -> str:
+        """Returns cached plain text for an enabled knowledge/ file (fast local read, $0 cost)."""
+        src = (self.knowledge_dir / rel_key).resolve()
+        if not src.is_file():
+            return ""
+        try:
+            src.relative_to(self.knowledge_dir.resolve())
+        except ValueError:
+            return ""
+        ext = src.suffix.lower()
+        if ext in (".png", ".jpg", ".jpeg"):
+            return ""
+        entry = self.manifest.get("files", {}).get(rel_key) or {}
+        h = str(entry.get("sha256") or "")[:12] or sha256_file(src)[:12]
+        cache_txt = self.cache_dir / h / "extracted_text.txt"
+        if cache_txt.is_file():
+            try:
+                return cache_txt.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                pass
+        text = ""
+        if ext == ".xlsx":
+            digest_p = render_xlsx_markdown_digest(src, self.cache_dir / h)
+            if digest_p and digest_p.is_file():
+                text = digest_p.read_text(encoding="utf-8", errors="ignore")
+        else:
+            text = extract_plain_text_for_coding(src, max_chars=240_000)
+        if text:
+            try:
+                cache_txt.parent.mkdir(parents=True, exist_ok=True)
+                cache_txt.write_text(text, encoding="utf-8")
+            except Exception:
+                pass
+        return text
+
+    def _find_local_exact_snippets(
+        self,
+        question: str,
+        enabled_rel_keys: list[str],
+        source_filter_name: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Fast (<25ms, $0) local exact-phrase & keyword scanner over enabled documents.
+        Prevents vector-search recall misses on needle-in-a-haystack entries (long directories,
+        specific codes/IDs) and enables single-call multi-hop reasoning across compact documents.
+        Strictly respects enabled_rel_keys (never touches disabled docs).
+        """
+        q_clean = (question or "").strip()
+        if not q_clean or not enabled_rel_keys:
+            return []
+        q_low = q_clean.lower()
+
+        # Extract meaningful tokens, consecutive 2-word phrases, and code-like identifiers (e.g. CS 201, ID-1042)
+        raw_words = re.findall(r"[a-z0-9]+", q_low)
+        keywords = [w for w in raw_words if len(w) >= 3 and w not in _LOCAL_STOPWORDS]
+        phrases: list[str] = []
+        for i in range(len(raw_words) - 1):
+            a, b = raw_words[i], raw_words[i + 1]
+            if (a not in _LOCAL_STOPWORDS or b not in _LOCAL_STOPWORDS) and (len(a) >= 2 and len(b) >= 2):
+                ph = f"{a} {b}"
+                if ph not in phrases:
+                    phrases.append(ph)
+        codes = [
+            re.sub(r"\s+", " ", c.strip()).lower()
+            for c in re.findall(r"\b[A-Za-z]{2,5}[- ]?\d{2,4}[A-Za-z0-9-]*\b", q_clean)
+        ]
+        if not keywords and not codes:
+            return []
+
+        want_multi_hop = any(h in q_low for h in _MULTI_HOP_HINTS)
+        target_keys = [
+            rk for rk in enabled_rel_keys
+            if (not source_filter_name or Path(rk).name.lower() == source_filter_name.lower())
+        ] or list(enabled_rel_keys)
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        compact_docs: list[tuple[int, str, str]] = []
+
+        for rk in target_keys:
+            txt = self._get_cached_plain_text(rk)
+            if not txt:
+                continue
+            fname = Path(rk).name
+            txt_low = txt.lower()
+
+            # Track compact docs (<= 18 KB) that match query for single-call multi-hop reasoning
+            if want_multi_hop and len(txt) <= 18_000:
+                kw_hits = sum(1 for k in set(keywords) if k in txt_low) + sum(2 for c in set(codes) if c in txt_low)
+                if kw_hits >= 2:
+                    compact_docs.append((kw_hits, fname, txt))
+
+            # Split into page-preserving or paragraph-grouped blocks (~950 chars)
+            blocks: list[tuple[Optional[int], str]] = []
+            page_splits = re.split(r"===\s*Page\s+(\d+)\s+of\s+\d+\s*===", txt)
+            if len(page_splits) >= 3:
+                for i in range(1, len(page_splits), 2):
+                    pg_num = int(page_splits[i])
+                    pg_body = (page_splits[i + 1] if i + 1 < len(page_splits) else "").strip()
+                    if pg_body:
+                        blocks.append((pg_num, pg_body))
+            else:
+                lines = [ln for ln in txt.splitlines() if ln.strip()]
+                buf: list[str] = []
+                buf_len = 0
+                for ln in lines:
+                    # Start a fresh block on numbered directory headers or markdown headings
+                    is_hdr = bool(re.match(r"^(#{1,3}\s+|\d{3}\s*[·.\-])", ln))
+                    if is_hdr and buf and buf_len >= 220:
+                        blocks.append((None, "\n".join(buf)))
+                        buf = [ln]
+                        buf_len = len(ln)
+                    else:
+                        buf.append(ln)
+                        buf_len += len(ln) + 1
+                        if buf_len >= 950:
+                            blocks.append((None, "\n".join(buf)))
+                            buf = []
+                            buf_len = 0
+                if buf:
+                    blocks.append((None, "\n".join(buf)))
+
+            for pg_num, blk in blocks:
+                blk_low = blk.lower()
+                blk_norm = re.sub(r"\s+", " ", blk_low)
+                score = 0.0
+                phrase_hit = False
+                code_hit = False
+                for c in set(codes):
+                    if c in blk_norm:
+                        score += 14.0
+                        code_hit = True
+                for ph in phrases:
+                    if ph in blk_norm:
+                        score += 12.0
+                        phrase_hit = True
+                matched_kws = [k for k in set(keywords) if k in blk_low]
+                score += 2.5 * len(matched_kws)
+                if score >= 7.5:
+                    scored.append((
+                        score,
+                        {
+                            "source": fname,
+                            "page": pg_num,
+                            "text": blk[:1800],
+                            "strong": bool(phrase_hit or code_hit or len(matched_kws) >= 3),
+                        },
+                    ))
+
+        out: list[dict[str, Any]] = []
+        total_chars = 0
+        budget = 11_500 if want_multi_hop else 5_500
+
+        # For multi-hop queries on compact documents (e.g. full curriculum prerequisite chain), include full compact text first
+        if compact_docs:
+            compact_docs.sort(key=lambda x: -x[0])
+            _, fname, full_txt = compact_docs[0]
+            chunk = full_txt[:9500]
+            out.append({"source": fname, "page": None, "text": chunk, "strong": True})
+            total_chars += len(chunk)
+
+        scored.sort(key=lambda x: -x[0])
+        seen_sigs: set[str] = set()
+        for _sc, item in scored:
+            sig = f"{item['source']}:{item['page']}:{item['text'][:80]}"
+            if sig in seen_sigs:
+                continue
+            if compact_docs and item["source"] == compact_docs[0][1]:
+                continue
+            if total_chars + len(item["text"]) > budget and out:
+                continue
+            seen_sigs.add(sig)
+            out.append(item)
+            total_chars += len(item["text"])
+            if len(out) >= 5:
+                break
+        return out
+
+    def _run_local_grounded_call(
+        self,
+        question: str,
+        model: str,
+        local_hits: list[dict[str, Any]],
+    ) -> RAGResult:
+        """Fast (~1-2s, low-token) grounded answer over exact verbatim local excerpts."""
+        from google.genai import types
+
+        client = self._get_client()
+        excerpts = []
+        citations: list[dict[str, Any]] = []
+        for h in local_hits[:5]:
+            pg_lbl = f", page {h['page']}" if h.get("page") else ""
+            excerpts.append(f"[Source: {h['source']}{pg_lbl}]\n{h['text']}")
+            citations.append({
+                "source": str(h["source"]),
+                "page": h.get("page"),
+                "snippet": " ".join(str(h["text"]).split())[:240],
+            })
+        prompt = (
+            "Answer the user's question accurately using ONLY the verbatim document excerpts below.\n"
+            "Preserve exact addresses, phone/fax numbers, emails, codes, prerequisites, and figures verbatim. "
+            "If the excerpts truly do not answer the question, reply with exactly 'NOT_FOUND_IN_DOCUMENTS'. "
+            "Keep the answer clear and concise (2 to 4 sentences for voice) and cite filename and page.\n\n"
+            + "\n\n".join(excerpts)
+            + f"\n\nUser request: {question}"
+        )
+        cfg_kwargs: dict[str, Any] = {}
+        try:
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
+        except Exception:
+            pass
+
+        resp = call_with_retry(
+            lambda: client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=types.GenerateContentConfig(**cfg_kwargs),
+            ),
+            max_attempts=2,
+            base_delay=0.8,
+            label=f"RAG.local_fallback({model})",
+        )
+        if self.token_tracker:
+            self.token_tracker.record_usage_metadata(model, getattr(resp, "usage_metadata", None))
+        text = (resp.text or "").strip()
+        if not text or "NOT_FOUND_IN_DOCUMENTS" in text.upper():
+            return RAGResult(found=False, answer="No supporting information was found in your reference documents.", citations=[], model_used=model)
+        if citations:
+            self.last_cited_source = citations[0]["source"]
+        return RAGResult(found=True, answer=text, citations=citations, model_used=model)
+
     def _run_file_search_call(
         self,
         store_name: str,
@@ -547,6 +795,7 @@ class RAGIndexer:
         effort: str,
         metadata_filter_expr: Optional[str],
         known_files: list[str],
+        local_hits: Optional[list[dict[str, Any]]] = None,
     ) -> RAGResult:
         from google.genai import types
 
@@ -556,22 +805,44 @@ class RAGIndexer:
             fs_kwargs["metadata_filter"] = metadata_filter_expr
 
         files_hint = ", ".join(known_files[:15])
+        local_block = ""
+        if local_hits:
+            parts = []
+            for h in local_hits[:4]:
+                pg_lbl = f", page {h['page']}" if h.get("page") else ""
+                parts.append(f"[Exact excerpt from {h['source']}{pg_lbl}]\n{h['text']}")
+            local_block = (
+                "\nVerified verbatim excerpts from enabled local documents (use together with File Search results):\n"
+                + "\n\n".join(parts)
+                + "\n"
+            )
+
         prompt = (
             f"Available enabled reference documents: [{files_hint}].\n"
             "Answer the user's question or summary request thoroughly and accurately using ONLY the retrieved "
-            "reference documents from the File Search store. "
-            "If the user asks to summarize 'the PDF' or 'the document' without a specific name, summarize the "
-            "relevant enabled document(s). "
-            "Reply with exactly 'NOT_FOUND_IN_DOCUMENTS' ONLY if the question is truly unrelated to all enabled documents "
-            "and no retrieved passage supports an answer. "
-            "Keep the answer clear, well-structured (2 to 4 concise sentences for voice), and cite filename and page/slide.\n\n"
+            "reference documents from the File Search store and any verified excerpts below. "
+            "STRICT ENTITY & FACT RULES:\n"
+            "- Match requested entity names, branch/store names, course codes, IDs, and numbers strictly. "
+            "NEVER silently substitute a similarly named entity if the exact requested one is missing; if only a "
+            "similarly named entry exists, state clearly that the exact entry was not found and mention the closest match.\n"
+            "- Preserve exact addresses, phone/fax numbers, emails, codes, and numerical figures verbatim.\n"
+            "- For multi-step chains (such as full prerequisite sequences), trace the COMPLETE chain end-to-end in one answer.\n"
+            "- If the user asks to summarize 'the PDF' or 'the document' without a specific name, summarize the "
+            "relevant enabled document(s).\n"
+            "- Reply with exactly 'NOT_FOUND_IN_DOCUMENTS' ONLY if the question is truly unrelated to all enabled "
+            "documents and no retrieved passage supports an answer.\n"
+            "- Keep the answer clear, well-structured (2 to 4 concise sentences for voice), and cite filename and page/slide.\n"
+            f"{local_block}\n"
             f"User request: {question}"
         )
+        # Keep RAG thinking crisp (LOW by default; MEDIUM only when user selects HIGH) to cut latency & token burn
+        eff_up = (effort or "MEDIUM").upper()
+        rag_thinking = "MEDIUM" if eff_up == "HIGH" else "LOW"
         cfg_kwargs: dict[str, Any] = {
             "tools": [types.Tool(file_search=types.FileSearch(**fs_kwargs))],
         }
         try:
-            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=effort)
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=rag_thinking)
         except Exception:
             pass
         try:
@@ -585,8 +856,8 @@ class RAGIndexer:
                 contents=prompt,
                 config=types.GenerateContentConfig(**cfg_kwargs),
             ),
-            max_attempts=3,
-            base_delay=1.2,
+            max_attempts=2,
+            base_delay=1.0,
             label=f"RAG.query({model})",
         )
         if self.token_tracker:
@@ -605,6 +876,14 @@ class RAGIndexer:
             snippet = (getattr(rc, "text", None) or "").strip()
             page = getattr(rc, "page_number", None)
             citations.append({"source": str(title), "page": page, "snippet": snippet[:240]})
+
+        if not citations and local_hits:
+            for h in local_hits[:3]:
+                citations.append({
+                    "source": str(h["source"]),
+                    "page": h.get("page"),
+                    "snippet": " ".join(str(h["text"]).split())[:240],
+                })
 
         if not text or "NOT_FOUND_IN_DOCUMENTS" in text.upper():
             return RAGResult(
@@ -625,12 +904,13 @@ class RAGIndexer:
         effort: str = "MEDIUM",
         source_filter: str = "",
     ) -> RAGResult:
-        """Runs a grounded File Search call honoring per-document enabled toggles and fuzzy matching."""
+        """Runs a hybrid grounded File Search + exact-excerpt call honoring enabled toggles and fuzzy matching."""
         self._load_manifest()
         store_name = self.manifest.get("store_name")
         all_indexed_keys = list(self.manifest.get("files", {}).keys())
         disabled = self.get_disabled_set()
-        enabled_files = [Path(k).name for k in all_indexed_keys if k not in disabled]
+        enabled_rel_keys = [k for k in all_indexed_keys if k not in disabled]
+        enabled_files = [Path(k).name for k in enabled_rel_keys]
 
         if not store_name or not all_indexed_keys:
             return RAGResult(
@@ -666,16 +946,40 @@ class RAGIndexer:
                 )
             primary_filter = broad_filter
 
+        # Fast (<25ms, $0) local exact-phrase/code snippet lookup over enabled documents
+        local_hits = self._find_local_exact_snippets(question, enabled_rel_keys, resolved_filter)
+        strong_local = [h for h in local_hits if h.get("strong")]
+
         # If only 1 enabled file exists and user didn't give an exact filename, enrich generic queries with its name
         effective_q = question
         if len(enabled_files) == 1 and enabled_files[0].lower() not in question.lower():
             effective_q = f"{question} (Referencing enabled document: {enabled_files[0]})"
 
-        res = self._run_file_search_call(store_name, effective_q, model, effort, primary_filter, enabled_files)
+        try:
+            res = self._run_file_search_call(
+                store_name, effective_q, model, effort, primary_filter, enabled_files, local_hits=local_hits
+            )
+        except Exception as exc:
+            if strong_local:
+                print(f"⚠️ [RAG]: File Search error ({exc}); falling back to exact local excerpts.", flush=True)
+                return self._run_local_grounded_call(question, model, strong_local)
+            raise
+
+        # If File Search missed an entity that exists verbatim locally, answer directly from local exact excerpts
+        miss_markers = ("was not found", "not listed", "not found in the reference", "no exact")
+        if strong_local and ((not res.found) or any(m in (res.answer or "").lower() for m in miss_markers)):
+            print("📚 [RAG]: Verifying against exact local excerpts for high-precision recall...", flush=True)
+            local_res = self._run_local_grounded_call(question, model, strong_local)
+            if local_res.found:
+                return local_res
+
         # Automatic retry across all enabled docs if a single-file filter yielded nothing
         if (not res.found) and resolved_filter is not None and primary_filter != broad_filter:
             print("📚 [RAG]: Retrying across all enabled documents for broad recall...", flush=True)
-            res = self._run_file_search_call(store_name, effective_q, model, effort, broad_filter, enabled_files)
+            broad_local = self._find_local_exact_snippets(question, enabled_rel_keys, None)
+            res = self._run_file_search_call(
+                store_name, effective_q, model, effort, broad_filter, enabled_files, local_hits=broad_local
+            )
         return res
 
 
